@@ -19,14 +19,19 @@ const __dirname = path.dirname(__filename);
 const app = express();
 const PORT = process.env.PORT || 3001;
 
+const HOST = process.env.HOST || '0.0.0.0';
+
+const LOCAL_OR_PRIVATE_ORIGIN_RE =
+    /^https?:\/\/(localhost|127\.0\.0\.1|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3})(:\d+)?$/;
+
 // Middleware
 app.use(cors({
-    origin: [
-        'http://localhost:3000',
-        'http://localhost:5173',
-        'http://127.0.0.1:5173',
-        'http://localhost:4173'
-    ],
+    origin(origin, callback) {
+        if (!origin || LOCAL_OR_PRIVATE_ORIGIN_RE.test(origin)) {
+            return callback(null, true);
+        }
+        return callback(new Error(`Origin not allowed by CORS: ${origin}`));
+    },
     credentials: true,
 }));
 app.use(express.json());
@@ -94,8 +99,8 @@ async function start() {
         app.set('io', io);
         console.log('🔌 Socket.IO initialized');
 
-        httpServer.listen(PORT, () => {
-            console.log(`🎲 Bingo API Server running on http://localhost:${PORT}`);
+        httpServer.listen(PORT, HOST, () => {
+            console.log(`🎲 Bingo API Server running on http://${HOST}:${PORT}`);
             console.log(`   Database: ${path.join(__dirname, 'bingo.db')}`);
         });
     } catch (error) {

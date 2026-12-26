@@ -1,6 +1,17 @@
 // API Client for the PolyBingo backend
 
-export const API_ORIGIN = import.meta.env.VITE_API_ORIGIN || 'http://localhost:3001';
+function resolveApiOrigin() {
+    if (import.meta.env.VITE_API_ORIGIN) {
+        return String(import.meta.env.VITE_API_ORIGIN).replace(/\/+$/, '');
+    }
+    if (typeof window !== 'undefined' && window.location?.hostname) {
+        const protocol = window.location.protocol === 'https:' ? 'https:' : 'http:';
+        return `${protocol}//${window.location.hostname}:3001`;
+    }
+    return 'http://localhost:3001';
+}
+
+export const API_ORIGIN = resolveApiOrigin();
 const API_BASE = API_ORIGIN + '/api';
 
 const TOKEN_KEY = 'bingo_token';
