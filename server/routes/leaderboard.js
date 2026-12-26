@@ -4,7 +4,49 @@ import { getDb, saveDb, getFirst, getAll, parseUserRow } from '../db.js';
 
 const router = express.Router();
 
-// Scoring functions (server-side version)
+const DEFAULT_AVATAR = {
+    character: 'warrior',
+    frame: 'default',
+    background: 'purple',
+    badge: null,
+    effect: null,
+};
+
+function parseAvatar(raw) {
+    if (!raw) return { ...DEFAULT_AVATAR };
+    if (typeof raw === 'object') return raw;
+    try {
+        const parsed = JSON.parse(raw);
+        return parsed && typeof parsed === 'object' ? parsed : { ...DEFAULT_AVATAR };
+    } catch {
+        return { ...DEFAULT_AVATAR };
+    }
+}
+
+function formatEntry(e, index) {
+    const wins = Number(e.wins) || 0;
+    const losses = Number(e.losses) || 0;
+    const totalPredictions = Number(e.total_predictions) || (wins + losses);
+    const winRate = e.win_rate !== null && e.win_rate !== undefined
+        ? Number(e.win_rate)
+        : (wins + losses > 0 ? (wins / (wins + losses)) * 100 : 0);
+
+    return {
+        rank: index + 1,
+        userId: e.user_id,
+        username: e.username || 'Anonymous',
+        avatar: parseAvatar(e.avatar),
+        score: Math.round((Number(e.score) || 0) * 100) / 100,
+        netProfit: Number(e.net_profit) || 0,
+        wins,
+        losses,
+        totalPredictions,
+        winRate: Math.round(winRate * 100) / 100,
+        currentStreak: Number(e.current_streak) || 0,
+    };
+}
+
+// Scoring functions (kept for /refresh)
 const MAX_PROFIT_LOG = 5;
 
 const calculateProfitScore = (netProfit) => {
@@ -43,25 +85,34 @@ router.get('/', (req, res) => {
         const db = getDb();
         const timeframe = req.query.timeframe || 'weekly';
 
-        const entries = getAll(db.exec(
-            `SELECT * FROM leaderboard WHERE timeframe = ? ORDER BY score DESC, win_rate DESC, net_profit DESC LIMIT 50`,
+        let rows = getAll(db.exec(
+            `SELECT l.*, u.avatar AS avatar
+             FROM leaderboard l
+             LEFT JOIN users u ON u.id = l.user_id
+             WHERE l.timeframe = ?
+             ORDER BY l.score DESC, l.win_rate DESC, l.net_profit DESC, l.wins DESC
+             LIMIT 50`,
             [timeframe]
         ));
 
+        // Fallback: if the requested timeframe has no rows yet, aggregate from all_time
+        if (rows.length === 0 && timeframe !== 'all_time') {
+            const fallback = getAll(db.exec(
+                `SELECT l.*, u.avatar AS avatar
+                 FROM leaderboard l
+                 LEFT JOIN users u ON u.id = l.user_id
+                 WHERE l.timeframe = 'all_time'
+                 ORDER BY l.score DESC, l.win_rate DESC, l.net_profit DESC, l.wins DESC
+                 LIMIT 50`
+            ));
+            if (fallback.length > 0) rows = fallback;
+        }
+
+        const entries = rows.map((e, index) => formatEntry(e, index));
+
         res.json({
             timeframe,
-            entries: entries.map((e, index) => ({
-                rank: index + 1,
-                userId: e.user_id,
-                username: e.username,
-                score: Math.round(e.score * 100) / 100,
-                netProfit: e.net_profit,
-                wins: e.wins,
-                losses: e.losses,
-                totalPredictions: e.total_predictions,
-                winRate: e.win_rate,
-                currentStreak: e.current_streak,
-            }))
+            entries,
         });
     } catch (error) {
         console.error('Get leaderboard error:', error);
@@ -76,7 +127,10 @@ router.get('/user/:userId', (req, res) => {
         const timeframe = req.query.timeframe || 'weekly';
 
         const entry = getFirst(db.exec(
-            `SELECT * FROM leaderboard WHERE user_id = ? AND timeframe = ?`,
+            `SELECT l.*, u.avatar AS avatar
+             FROM leaderboard l
+             LEFT JOIN users u ON u.id = l.user_id
+             WHERE l.user_id = ? AND l.timeframe = ?`,
             [req.params.userId, timeframe]
         ));
 
@@ -84,27 +138,20 @@ router.get('/user/:userId', (req, res) => {
             return res.json({ rank: null, entry: null });
         }
 
-        // Get rank
         const rankResult = getFirst(db.exec(
-            `SELECT COUNT(*) as rank FROM leaderboard WHERE timeframe = ? AND score > ?`,
-            [timeframe, entry.score]
+            `SELECT COUNT(*) AS rank FROM leaderboard
+             WHERE timeframe = ? AND (score > ? OR (score = ? AND net_profit > ?))`,
+            [timeframe, entry.score, entry.score, entry.net_profit]
         ));
 
-        const rank = (rankResult?.rank || 0) + 1;
+        const rank = (Number(rankResult?.rank) || 0) + 1;
+
+        let formatted = formatEntry(entry, 0);
+        formatted = { ...formatted, rank };
 
         res.json({
             rank,
-            entry: {
-                userId: entry.user_id,
-                username: entry.username,
-                score: Math.round(entry.score * 100) / 100,
-                netProfit: entry.net_profit,
-                wins: entry.wins,
-                losses: entry.losses,
-                totalPredictions: entry.total_predictions,
-                winRate: entry.win_rate,
-                currentStreak: entry.current_streak,
-            }
+            entry: formatted,
         });
     } catch (error) {
         console.error('Get user leaderboard error:', error);
@@ -116,32 +163,25 @@ router.get('/user/:userId', (req, res) => {
 router.post('/refresh', (req, res) => {
     try {
         const db = getDb();
-        const timeframe = req.body.timeframe || 'weekly';
+        const timeframe = req.body?.timeframe || 'weekly';
 
-        // Get all users
         const users = getAll(db.exec('SELECT * FROM users'));
 
         users.forEach(userRow => {
             const user = parseUserRow(userRow);
-
-            // Get user's resolved trades for this timeframe
-            // For MVP, we use all-time stats from user.stats.urs
             const ursStats = user.stats?.urs || { correctTrades: 0, totalTrades: 0, resolvedTrades: 0 };
 
-            // Calculate mock stats (in production, calculate from actual trades with timeframe filter)
             const stats = {
-                netProfit: (ursStats.correctTrades || 0) * 50, // Assume 50 coins per win
+                netProfit: (ursStats.correctTrades || 0) * 50,
                 wins: ursStats.correctTrades || 0,
-                losses: (ursStats.resolvedTrades || 0) - (ursStats.correctTrades || 0),
+                losses: Math.max(0, (ursStats.resolvedTrades || 0) - (ursStats.correctTrades || 0)),
                 currentStreak: user.stats?.currentStreak || 0,
             };
 
             const score = calculateScore(stats);
-            const winRate = stats.wins + stats.losses > 0
-                ? (stats.wins / (stats.wins + stats.losses)) * 100
-                : 0;
+            const total = stats.wins + stats.losses;
+            const winRate = total > 0 ? (stats.wins / total) * 100 : 0;
 
-            // Upsert leaderboard entry
             db.run(`
                 INSERT INTO leaderboard (id, user_id, username, timeframe, score, net_profit, wins, losses, total_predictions, win_rate, current_streak, last_updated)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -164,7 +204,7 @@ router.post('/refresh', (req, res) => {
                 stats.netProfit,
                 stats.wins,
                 stats.losses,
-                stats.wins + stats.losses,
+                total,
                 winRate,
                 stats.currentStreak,
                 new Date().toISOString()

@@ -4,6 +4,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 
 import { initDb } from './db.js';
+import { initSocket, getPublicRooms } from './socket.js';
 import usersRouter from './routes/users.js';
 import walletsRouter from './routes/wallets.js';
 
@@ -20,7 +21,12 @@ const PORT = process.env.PORT || 3001;
 
 // Middleware
 app.use(cors({
-    origin: ['http://localhost:3000', 'http://localhost:5173'],
+    origin: [
+        'http://localhost:3000',
+        'http://localhost:5173',
+        'http://127.0.0.1:5173',
+        'http://localhost:4173'
+    ],
     credentials: true,
 }));
 app.use(express.json());
@@ -38,6 +44,16 @@ app.use('/api/bingos', bingosRouter);
 app.use('/api/trades', tradesRouter);
 app.use('/api/leaderboard', leaderboardRouter);
 app.use('/api/markets', marketsRouter);
+
+// Public live rooms listing
+app.get('/api/rooms', (req, res) => {
+    try {
+        res.json({ rooms: getPublicRooms() });
+    } catch (err) {
+        console.error('Error listing rooms:', err);
+        res.status(500).json({ error: 'Failed to list rooms' });
+    }
+});
 
 // Health check
 app.get('/api/health', (req, res) => {
@@ -74,8 +90,8 @@ async function start() {
         const httpServer = createServer(app);
 
         // Initialize Socket.IO
-        const { initSocket } = await import('./socket.js');
-        initSocket(httpServer);
+        const io = initSocket(httpServer);
+        app.set('io', io);
         console.log('🔌 Socket.IO initialized');
 
         httpServer.listen(PORT, () => {

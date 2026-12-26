@@ -1,8 +1,38 @@
 import { useState } from 'react';
-import { useNavigate } from 'react-router-dom';
-import { ArrowLeft, User, Mail, Lock, CheckCircle, RefreshCw, AlertCircle, Coins } from 'lucide-react';
+import { Link, useNavigate } from 'react-router-dom';
+import { AlertCircle, Coins } from 'lucide-react';
 import { useAuth } from '../../context/AuthContext';
-import { useWallet } from '../../context/WalletContext';
+import { useToast } from '../../context/ToastContext';
+
+function BrandMark({ className = 'h-10 w-10' }) {
+    return (
+        <svg viewBox="0 0 28 28" className={`shrink-0 ${className}`} aria-hidden="true" focusable="false">
+            {Array.from({ length: 9 }).map((_, index) => {
+                const col = index % 3;
+                const row = Math.floor(index / 3);
+                return (
+                    <rect
+                        key={index}
+                        x={col * 10}
+                        y={row * 10}
+                        width="8"
+                        height="8"
+                        rx="1.5"
+                        fill={index === 4 ? 'var(--yes)' : 'var(--accent)'}
+                    />
+                );
+            })}
+        </svg>
+    );
+}
+
+const INPUT_CLASS =
+    'h-10 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none transition-colors focus:border-[var(--accent)] disabled:opacity-60';
+
+const LABEL_CLASS = 'mb-1.5 block text-[11px] font-semibold uppercase tracking-[0.08em] text-[var(--text-muted)]';
+
+const GUEST_BTN =
+    'inline-flex h-10 w-full items-center justify-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-4 text-[13px] font-semibold text-emerald-500 transition-colors hover:bg-emerald-500/15 disabled:cursor-not-allowed disabled:opacity-50';
 
 export default function SignupPage() {
     const [username, setUsername] = useState('');
@@ -10,62 +40,54 @@ export default function SignupPage() {
     const [password, setPassword] = useState('');
     const [error, setError] = useState('');
     const [isLoading, setIsLoading] = useState(false);
-    const [verificationCode, setVerificationCode] = useState('');
-    const [showVerification, setShowVerification] = useState(false);
-    const [displayCode, setDisplayCode] = useState('');
+    const [guestBusy, setGuestBusy] = useState(false);
     const navigate = useNavigate();
-    const { signup, verifyEmail, resendVerificationCode } = useAuth();
-    const { earnCoins } = useWallet();
+    const { signup, loginAsGuest } = useAuth();
+    const { toast } = useToast();
 
     const handleSignup = async (e) => {
         e.preventDefault();
         setError('');
 
         if (!username || !email || !password) {
-            setError('Please fill in all fields');
+            setError('Please fill in all fields.');
             return;
         }
-        if (username.length < 3) {
-            setError('Username must be at least 3 characters');
+        if (username.trim().length < 3) {
+            setError('Username must be at least 3 characters.');
             return;
         }
         if (!email.includes('@') || !email.includes('.')) {
-            setError('Please enter a valid email address');
+            setError('Please enter a valid email address.');
             return;
         }
         if (password.length < 6) {
-            setError('Password must be at least 6 characters');
+            setError('Password must be at least 6 characters.');
             return;
         }
 
         setIsLoading(true);
         try {
-            const result = await signup(username, email, password);
+            const result = await signup(username.trim(), email, password);
 
             if (result.success) {
-                // API mode: signup auto-verifies, so go directly to home
-                earnCoins(50, 'Welcome bonus! 🎉');
+                toast.success('Your account is ready with 1,000 starting coins.', 'Welcome to PolyBingo');
                 navigate('/');
-            } else if (result.needsVerification) {
-                // Legacy mode with email verification
-                setShowVerification(true);
-                setDisplayCode(result.code);
             } else {
-                // Handle specific error messages
                 const errorMessage = result.error || 'Failed to create account';
-                if (errorMessage.includes('Email already')) {
+                if (errorMessage.toLowerCase().includes('email already')) {
                     setError('This email is already registered. Please log in instead.');
-                } else if (errorMessage.includes('Username already')) {
+                } else if (errorMessage.toLowerCase().includes('username already')) {
                     setError('This username is already taken. Please choose another one.');
                 } else {
                     setError(errorMessage);
                 }
             }
         } catch (err) {
-            const errorMessage = err.message || 'Failed to create account';
-            if (errorMessage.includes('Email already') || errorMessage.includes('email already')) {
+            const errorMessage = err?.message || 'Failed to create account';
+            if (errorMessage.toLowerCase().includes('email already')) {
                 setError('This email is already registered. Please log in instead.');
-            } else if (errorMessage.includes('Username already') || errorMessage.includes('username already')) {
+            } else if (errorMessage.toLowerCase().includes('username already')) {
                 setError('This username is already taken. Please choose another one.');
             } else {
                 setError(errorMessage);
@@ -75,178 +97,125 @@ export default function SignupPage() {
         }
     };
 
-    const handleVerify = (e) => {
-        e.preventDefault();
+    const handleGuest = async () => {
+        if (guestBusy) return;
+        setGuestBusy(true);
         setError('');
-
-        if (verificationCode.length !== 6) {
-            setError('Please enter the 6-digit code');
-            return;
-        }
-
-        const result = verifyEmail(verificationCode);
-        if (result.success) {
-            earnCoins(50, 'Welcome bonus! 🎉');
+        try {
+            await loginAsGuest();
             navigate('/');
-        } else {
-            setError(result.error || 'Invalid verification code');
+        } catch (err) {
+            setError(err?.message || 'Guest mode is unavailable right now.');
+        } finally {
+            setGuestBusy(false);
         }
     };
 
-    const handleResend = () => {
-        const result = resendVerificationCode();
-        if (result.success) {
-            setDisplayCode(result.code);
-            setError('');
-        }
-    };
-
-    // Verification screen
-    if (showVerification) {
-        return (
-            <div className="min-h-screen gradient-hero p-6">
-                <button
-                    onClick={() => setShowVerification(false)}
-                    className="text-white hover:bg-white/20 p-2 rounded-xl transition-colors mb-8"
-                >
-                    <ArrowLeft size={24} />
-                </button>
-
-                <div className="max-w-md mx-auto">
-                    <div className="text-center mb-8">
-                        <div className="bg-white/20 w-20 h-20 rounded-full flex items-center justify-center mx-auto mb-4">
-                            <Mail className="text-white" size={40} />
+    return (
+        <div className="flex min-h-[calc(100vh-96px)] items-center justify-center py-6">
+            <div className="w-full max-w-md">
+                <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] p-6 sm:p-7">
+                    <div className="flex items-center gap-3">
+                        <BrandMark />
+                        <div className="min-w-0">
+                            <h1 className="text-xl font-semibold tracking-tight text-[var(--text-primary)]">
+                                Create Account
+                            </h1>
+                            <p className="text-xs text-[var(--text-muted)]">
+                                Start with 1,000 coins and trade prediction markets
+                            </p>
                         </div>
-                        <h2 className="text-3xl font-bold text-white mb-2">Verify Your Email</h2>
-                        <p className="text-white/80">
-                            We sent a verification code to<br />
-                            <span className="font-semibold">{email}</span>
-                        </p>
-                    </div>
-
-                    {/* Demo: Show code for testing */}
-                    <div className="bg-green-500/20 border border-green-400/50 p-4 rounded-xl mb-6 text-center">
-                        <p className="text-white/80 text-sm mb-1">Demo Mode - Your code:</p>
-                        <p className="text-2xl font-mono font-bold text-white tracking-widest">{displayCode}</p>
                     </div>
 
                     {error && (
-                        <div className="bg-red-500/20 border border-red-400/50 text-white p-4 rounded-xl mb-6 flex items-center gap-3">
-                            <AlertCircle size={20} className="flex-shrink-0" />
-                            {error}
+                        <div
+                            role="alert"
+                            className="mt-5 flex items-start gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2.5 text-xs text-rose-500"
+                        >
+                            <AlertCircle size={14} className="mt-px shrink-0" aria-hidden="true" />
+                            <span>{error}</span>
                         </div>
                     )}
 
-                    <form onSubmit={handleVerify} className="space-y-4">
-                        <input
-                            type="text"
-                            placeholder="Enter 6-digit code"
-                            value={verificationCode}
-                            onChange={(e) => setVerificationCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                            className="input-glass text-center text-2xl tracking-widest font-mono"
-                            maxLength={6}
-                        />
+                    <form onSubmit={handleSignup} className="mt-5 space-y-3.5" noValidate>
+                        <div>
+                            <label htmlFor="signup-username" className={LABEL_CLASS}>
+                                Username
+                            </label>
+                            <input
+                                id="signup-username"
+                                type="text"
+                                autoComplete="username"
+                                placeholder="trader_name"
+                                value={username}
+                                onChange={(e) => setUsername(e.target.value)}
+                                className={INPUT_CLASS}
+                                disabled={isLoading}
+                            />
+                        </div>
+
+                        <div>
+                            <label htmlFor="signup-email" className={LABEL_CLASS}>
+                                Email
+                            </label>
+                            <input
+                                id="signup-email"
+                                type="email"
+                                autoComplete="email"
+                                placeholder="you@example.com"
+                                value={email}
+                                onChange={(e) => setEmail(e.target.value)}
+                                className={INPUT_CLASS}
+                                disabled={isLoading}
+                            />
+                        </div>
+
+                        <div>
+                            <label htmlFor="signup-password" className={LABEL_CLASS}>
+                                Password
+                            </label>
+                            <input
+                                id="signup-password"
+                                type="password"
+                                autoComplete="new-password"
+                                placeholder="At least 6 characters"
+                                value={password}
+                                onChange={(e) => setPassword(e.target.value)}
+                                className={INPUT_CLASS}
+                                disabled={isLoading}
+                            />
+                        </div>
 
                         <button
                             type="submit"
-                            className="w-full bg-white text-primary-600 py-4 rounded-xl font-bold text-lg shadow-lg hover:shadow-xl transition-all"
+                            disabled={isLoading}
+                            className="mt-1.5 inline-flex h-10 w-full items-center justify-center rounded-lg bg-[var(--accent)] px-4 text-[13px] font-semibold text-white transition-[filter] hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-50"
                         >
-                            <span className="flex items-center justify-center gap-2">
-                                <CheckCircle size={20} />
-                                Verify Email
-                            </span>
+                            {isLoading ? 'Creating account…' : 'Create Account · 1,000 coins'}
                         </button>
                     </form>
 
-                    <div className="mt-6 text-center">
-                        <button
-                            onClick={handleResend}
-                            className="text-white/80 hover:text-white flex items-center justify-center gap-2 mx-auto"
-                        >
-                            <RefreshCw size={16} />
-                            Resend code
+                    <div className="mt-5 space-y-2.5 border-t border-[var(--border-subtle)] pt-4">
+                        <button type="button" onClick={handleGuest} disabled={guestBusy} className={GUEST_BTN}>
+                            <Coins size={14} aria-hidden="true" />
+                            {guestBusy ? 'Starting guest session…' : 'Continue as Guest (1,000 coins)'}
                         </button>
-                    </div>
-                </div>
-            </div>
-        );
-    }
-
-    return (
-        <div className="min-h-screen gradient-hero p-6">
-            <button
-                onClick={() => navigate('/welcome')}
-                className="text-white hover:bg-white/20 p-2 rounded-xl transition-colors mb-8"
-            >
-                <ArrowLeft size={24} />
-            </button>
-
-            <div className="max-w-md mx-auto">
-                <h2 className="text-4xl font-bold text-white mb-2">Create Account</h2>
-                <p className="text-white/80 mb-8">Join the bingo party and start playing!</p>
-
-                {error && (
-                    <div className="bg-red-500/20 border border-red-400/50 text-white p-4 rounded-xl mb-6 flex items-center gap-3">
-                        <AlertCircle size={20} className="flex-shrink-0" />
-                        <span>{error}</span>
-                    </div>
-                )}
-
-                <form onSubmit={handleSignup} className="space-y-4">
-                    <div className="relative">
-                        <User className="absolute left-4 top-1/2 -translate-y-1/2 text-white/60" size={20} />
-                        <input
-                            type="text"
-                            placeholder="Username"
-                            value={username}
-                            onChange={(e) => setUsername(e.target.value)}
-                            className="input-glass pl-12"
-                            disabled={isLoading}
-                        />
+                        <Link
+                            to="/"
+                            className="flex h-8 items-center justify-center text-center text-[13px] font-medium text-[var(--text-secondary)] underline-offset-2 hover:text-[var(--text-primary)] hover:underline"
+                        >
+                            Browse markets without an account
+                        </Link>
                     </div>
 
-                    <div className="relative">
-                        <Mail className="absolute left-4 top-1/2 -translate-y-1/2 text-white/60" size={20} />
-                        <input
-                            type="email"
-                            placeholder="Email"
-                            value={email}
-                            onChange={(e) => setEmail(e.target.value)}
-                            className="input-glass pl-12"
-                            disabled={isLoading}
-                        />
-                    </div>
-
-                    <div className="relative">
-                        <Lock className="absolute left-4 top-1/2 -translate-y-1/2 text-white/60" size={20} />
-                        <input
-                            type="password"
-                            placeholder="Password"
-                            value={password}
-                            onChange={(e) => setPassword(e.target.value)}
-                            className="input-glass pl-12"
-                            disabled={isLoading}
-                        />
-                    </div>
-
-                    <button
-                        type="submit"
-                        disabled={isLoading}
-                        className={`w-full bg-white text-primary-600 py-4 rounded-xl font-bold text-lg shadow-lg hover:shadow-xl transition-all mt-6 ${isLoading ? 'opacity-70 cursor-not-allowed' : ''}`}
-                    >
-                        {isLoading ? 'Creating Account...' : 'Sign Up & Get 50 Coins'}
-                    </button>
-                </form>
-
-                <div className="mt-8 text-center">
-                    <p className="text-white/80">
+                    <p className="mt-4 text-center text-xs text-[var(--text-muted)]">
                         Already have an account?{' '}
-                        <button
-                            onClick={() => navigate('/login')}
-                            className="text-white font-semibold hover:underline"
+                        <Link
+                            to="/login"
+                            className="font-semibold text-[var(--accent)] underline-offset-2 hover:underline"
                         >
                             Log in
-                        </button>
+                        </Link>
                     </p>
                 </div>
             </div>

@@ -1,158 +1,140 @@
-import { createContext, useContext, useState, useEffect } from 'react';
+import { createContext, useContext, useState, useEffect, useCallback, useMemo } from 'react';
 import { useAuth } from './AuthContext';
-import { walletAPI } from '../api/client';
+import { walletsAPI } from '../api/client';
 
 const WalletContext = createContext(null);
 
-const STARTING_COINS = 100;
-
 export function WalletProvider({ children }) {
     const { user } = useAuth();
-    const [coins, setCoins] = useState(STARTING_COINS);
-    const [cash, setCash] = useState(10.00); // Real money balance
+    const userId = user?.id || null;
+
+    const [coins, setCoins] = useState(0);
     const [transactions, setTransactions] = useState([]);
     const [loading, setLoading] = useState(false);
+    const [error, setError] = useState(null);
 
-    // Sync wallet from server when user changes
-    useEffect(() => {
-        const syncWallet = async () => {
-            if (user?.id) {
-                setLoading(true);
-                try {
-                    const data = await walletAPI.getWallet(user.id);
-                    setCoins(data.coins);
-                    setCash(data.cash || 0.00);
-                    setTransactions(data.transactions || []);
-                } catch (error) {
-                    console.warn('Failed to fetch wallet:', error);
-                    // Fallback to localStorage
-                    const savedCoins = localStorage.getItem('bingo_coins');
-                    const savedCash = localStorage.getItem('bingo_cash');
-                    const savedTransactions = localStorage.getItem('bingo_transactions');
-                    setCoins(savedCoins ? parseInt(savedCoins, 10) : STARTING_COINS);
-                    setCash(savedCash ? parseFloat(savedCash) : 0.00);
-                    setTransactions(savedTransactions ? JSON.parse(savedTransactions) : []);
-                }
-                setLoading(false);
-            }
-        };
-        syncWallet();
-    }, [user?.id]);
-
-    // Save to localStorage as backup
-    useEffect(() => {
-        localStorage.setItem('bingo_coins', coins.toString());
-    }, [coins]);
-
-    useEffect(() => {
-        localStorage.setItem('bingo_cash', cash.toString());
-    }, [cash]);
-
-    useEffect(() => {
-        localStorage.setItem('bingo_transactions', JSON.stringify(transactions));
-    }, [transactions]);
-
-    const addTransaction = (type, amount, description, currency = 'coins') => {
-        const transaction = {
-            id: Date.now().toString(),
-            type, // 'earn' or 'spend'
-            amount,
-            description,
-            currency, // 'coins' or 'cash'
-            timestamp: new Date().toISOString(),
-        };
-        setTransactions(prev => [transaction, ...prev].slice(0, 100));
-    };
-
-    const earnCoins = async (amount, reason = 'Reward') => {
-        // Optimistic update
-        setCoins(prev => prev + amount);
-        addTransaction('earn', amount, reason, 'coins');
-
-        // Sync to server
-        if (user?.id) {
-            try {
-                const data = await walletAPI.earnCoins(user.id, amount, reason);
-                setCoins(data.coins);
-            } catch (error) {
-                console.warn('Failed to sync earn to server');
-            }
+    const refreshWallet = useCallback(async () => {
+        if (!userId) {
+            setCoins(0);
+            setTransactions([]);
+            setError(null);
+            return null;
         }
-        return true;
-    };
+        setLoading(true);
+        try {
+            const data = await walletsAPI.get(userId);
+            setCoins(Number(data.coins) || 0);
+            setTransactions(data.transactions || []);
+            setError(null);
+            return data;
+        } catch (err) {
+            console.warn('Failed to fetch wallet:', err);
+            setError(err?.message || 'Failed to load wallet');
+            return null;
+        } finally {
+            setLoading(false);
+        }
+    }, [userId]);
 
-    const spendCoins = async (amount, reason = 'Purchase') => {
-        if (coins < amount) {
+    // Load wallet whenever the authenticated user changes
+    useEffect(() => {
+        refreshWallet();
+    }, [refreshWallet]);
+
+    /**
+     * Apply an authoritative balance returned by a server mutation
+     * (trade response `newBalance`, earn/spend/topup response `coins`).
+     * This NEVER triggers another wallet mutation, so there is no double-charge.
+     */
+    const syncBalance = useCallback((newBalance) => {
+        const next = Number(newBalance);
+        if (Number.isFinite(next)) {
+            setCoins(next);
+        }
+    }, []);
+
+    const earnCoins = useCallback(async (amount, reason = 'Reward') => {
+        if (!userId) return false;
+        const value = Number(amount);
+        if (!Number.isFinite(value) || value <= 0) return false;
+        try {
+            const data = await walletsAPI.earn(userId, value, reason);
+            if (data?.coins !== undefined) syncBalance(data.coins);
+            refreshWallet();
+            return true;
+        } catch (err) {
+            console.warn('Failed to earn coins:', err);
             return false;
         }
+    }, [userId, syncBalance, refreshWallet]);
 
-        // Optimistic update
-        setCoins(prev => prev - amount);
-        addTransaction('spend', amount, reason, 'coins');
-
-        // Sync to server only if real user
-        if (user?.id && !user.id.toString().startsWith('guest_')) {
-            try {
-                const data = await walletAPI.spendCoins(user.id, amount, reason);
-                if (!data.success) {
-                    // Revert if server says insufficient funds
-                    setCoins(prev => prev + amount);
-                    return false;
-                }
-                setCoins(data.coins);
-            } catch (error) {
-                console.warn('Failed to sync spend to server', error);
-                // Don't revert for 404s if we are in a weird state, trust local?
-                // Actually if server 404s (wallet not found), we should probably revert or ignore
-                if (error.message.includes('404')) {
-                    console.error('Wallet not found on server');
-                }
-            }
+    const spendCoins = useCallback(async (amount, reason = 'Purchase') => {
+        if (!userId) return false;
+        const value = Number(amount);
+        if (!Number.isFinite(value) || value <= 0) return false;
+        if (coins < value) return false;
+        try {
+            const data = await walletsAPI.spend(userId, value, reason);
+            if (data?.coins !== undefined) syncBalance(data.coins);
+            refreshWallet();
+            return data?.success !== false;
+        } catch (err) {
+            // Server rejected (e.g. insufficient coins) — resync with authoritative balance if provided
+            if (err?.data?.coins !== undefined) syncBalance(err.data.coins);
+            console.warn('Failed to spend coins:', err);
+            return false;
         }
-        return true;
-    };
+    }, [userId, coins, syncBalance, refreshWallet]);
 
-    const earnCash = async (amount, reason = 'Deposit') => {
-        setCash(prev => prev + amount);
-        addTransaction('earn', amount, reason, 'cash');
-        // Server sync would go here
-        return true;
-    };
+    const topupCoins = useCallback(async () => {
+        if (!userId) return { success: false, error: 'Not authenticated' };
+        try {
+            const data = await walletsAPI.topup(userId);
+            if (data?.coins !== undefined) syncBalance(data.coins);
+            refreshWallet();
+            return { ...data, success: data?.success !== false };
+        } catch (err) {
+            if (err?.data?.coins !== undefined) syncBalance(err.data.coins);
+            return {
+                success: false,
+                error: err?.message || 'Top-up failed',
+                ...(err?.data || {}),
+            };
+        }
+    }, [userId, syncBalance, refreshWallet]);
 
-    const spendCash = async (amount, reason = 'Withdrawal') => {
-        if (cash < amount) return false;
-        setCash(prev => prev - amount);
-        addTransaction('spend', amount, reason, 'cash');
-        return true;
-    };
+    const canAfford = useCallback((amount) => coins >= Number(amount || 0), [coins]);
 
-    const canAfford = (amount) => coins >= amount; // Defaults to checking coins
-
-    const resetWallet = () => {
-        setCoins(STARTING_COINS);
-        setCash(0.00);
-        setTransactions([]);
-        localStorage.removeItem('bingo_coins');
-        localStorage.removeItem('bingo_cash');
-        localStorage.removeItem('bingo_transactions');
-    };
-
-    return (
-        <WalletContext.Provider value={{
+    const value = useMemo(
+        () => ({
             coins,
-            cash,
             transactions,
             loading,
+            error,
+            refreshWallet,
+            syncBalance,
             earnCoins,
             spendCoins,
-            earnCash,
-            spendCash,
+            topupCoins,
             canAfford,
-            resetWallet,
-        }}>
-            {children}
-        </WalletContext.Provider>
+            // Legacy read-only field (cash economy was never wired to the backend)
+            cash: 0,
+        }),
+        [
+            coins,
+            transactions,
+            loading,
+            error,
+            refreshWallet,
+            syncBalance,
+            earnCoins,
+            spendCoins,
+            topupCoins,
+            canAfford,
+        ]
     );
+
+    return <WalletContext.Provider value={value}>{children}</WalletContext.Provider>;
 }
 
 export function useWallet() {

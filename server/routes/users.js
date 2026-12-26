@@ -1,6 +1,6 @@
 import express from 'express';
 import { v4 as uuidv4 } from 'uuid';
-import { getDb, saveDb, parseUserRow, getFirst, getAll } from '../db.js';
+import { getDb, saveDb, parseUserRow, getFirst, getAll, ensureUserWallet } from '../db.js';
 
 const router = express.Router();
 
@@ -11,6 +11,13 @@ function hashPassword(password) {
 
 function verifyPassword(password, hash) {
     return hashPassword(password) === hash;
+}
+
+const STARTING_COINS = 1000;
+
+function getUserCoins(db, userId) {
+    const wallet = getFirst(db.exec('SELECT coins FROM wallets WHERE user_id = ?', [userId]));
+    return wallet ? Number(wallet.coins) || 0 : 0;
 }
 
 // Generate session token
@@ -59,8 +66,9 @@ router.post('/signup', (req, res) => {
             now
         ]);
 
-        // Create wallet
-        db.run('INSERT INTO wallets (user_id, coins) VALUES (?, ?)', [userId, 100]);
+        // Create wallet with starting coins
+        db.run('INSERT OR IGNORE INTO wallets (user_id, coins) VALUES (?, ?)', [userId, STARTING_COINS]);
+        ensureUserWallet(userId, STARTING_COINS);
 
         // Create session
         const token = generateToken();
@@ -71,8 +79,9 @@ router.post('/signup', (req, res) => {
 
         const userRow = getFirst(db.exec('SELECT * FROM users WHERE id = ?', [userId]));
         const user = parseUserRow(userRow);
+        const coins = getUserCoins(db, userId);
 
-        res.status(201).json({ user, token });
+        res.status(201).json({ user, coins, token });
     } catch (error) {
         console.error('Signup error:', error);
         res.status(500).json({ error: 'Failed to create user' });
@@ -98,6 +107,9 @@ router.post('/login', (req, res) => {
             return res.status(401).json({ error: 'Invalid credentials' });
         }
 
+        // Ensure wallet exists with starting coins
+        ensureUserWallet(row.id, STARTING_COINS);
+
         // Create session
         const token = generateToken();
         const expiresAt = new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
@@ -105,8 +117,9 @@ router.post('/login', (req, res) => {
         saveDb();
 
         const user = parseUserRow(row);
+        const coins = getUserCoins(db, row.id);
 
-        res.json({ user, token });
+        res.json({ user, coins, token });
     } catch (error) {
         console.error('Login error:', error);
         res.status(500).json({ error: 'Failed to login' });
@@ -137,8 +150,9 @@ router.post('/guest', (req, res) => {
             now
         ]);
 
-        // Create wallet
-        db.run('INSERT INTO wallets (user_id, coins) VALUES (?, ?)', [userId, 100]);
+        // Create wallet with starting coins
+        db.run('INSERT OR IGNORE INTO wallets (user_id, coins) VALUES (?, ?)', [userId, STARTING_COINS]);
+        ensureUserWallet(userId, STARTING_COINS);
 
         // Create session
         const token = generateToken();
@@ -147,8 +161,9 @@ router.post('/guest', (req, res) => {
 
         const userRow = getFirst(db.exec('SELECT * FROM users WHERE id = ?', [userId]));
         const user = parseUserRow(userRow);
+        const coins = getUserCoins(db, userId);
 
-        res.status(201).json({ user, token });
+        res.status(201).json({ user, coins, token });
     } catch (error) {
         console.error('Guest login error:', error);
         res.status(500).json({ error: 'Failed to create guest user' });
@@ -180,8 +195,10 @@ router.get('/session', (req, res) => {
             return res.status(404).json({ error: 'User not found' });
         }
 
+        ensureUserWallet(userRow.id, STARTING_COINS);
         const user = parseUserRow(userRow);
-        res.json({ user });
+        const coins = getUserCoins(db, userRow.id);
+        res.json({ user, coins });
     } catch (error) {
         console.error('Session error:', error);
         res.status(500).json({ error: 'Failed to validate session' });
@@ -207,7 +224,7 @@ router.get('/search', (req, res) => {
         ));
 
         res.json({
-            users: users.map(u => parseUserRow(u))
+            users: users.map(u => ({ ...parseUserRow(u), coins: getUserCoins(db, u.id) }))
         });
     } catch (error) {
         console.error('Search users error:', error);
@@ -223,7 +240,8 @@ router.get('/:id', (req, res) => {
         if (!userRow) {
             return res.status(404).json({ error: 'User not found' });
         }
-        res.json({ user: parseUserRow(userRow) });
+        const coins = getUserCoins(db, userRow.id);
+        res.json({ user: parseUserRow(userRow), coins });
     } catch (error) {
         console.error('Get user error:', error);
         res.status(500).json({ error: 'Failed to get user' });
@@ -234,10 +252,26 @@ router.get('/:id', (req, res) => {
 router.put('/:id', (req, res) => {
     try {
         const db = getDb();
-        const { avatar, ownedCosmetics, rewards, stats, leagues } = req.body;
+        const { username, avatar, ownedCosmetics, rewards, stats, leagues } = req.body;
 
         const updates = [];
         const values = [];
+
+        if (username !== undefined) {
+            const trimmed = String(username || '').trim();
+            if (trimmed.length < 3 || trimmed.length > 32) {
+                return res.status(400).json({ error: 'Username must be between 3 and 32 characters' });
+            }
+            const taken = getFirst(db.exec(
+                'SELECT id FROM users WHERE username = ? AND id != ?',
+                [trimmed, req.params.id]
+            ));
+            if (taken) {
+                return res.status(409).json({ error: 'Username already taken' });
+            }
+            updates.push('username = ?');
+            values.push(trimmed);
+        }
 
         if (avatar !== undefined) {
             updates.push('avatar = ?');
@@ -267,7 +301,8 @@ router.put('/:id', (req, res) => {
         }
 
         const userRow = getFirst(db.exec('SELECT * FROM users WHERE id = ?', [req.params.id]));
-        res.json({ user: parseUserRow(userRow) });
+        const coins = userRow ? getUserCoins(db, userRow.id) : 0;
+        res.json({ user: parseUserRow(userRow), coins });
     } catch (error) {
         console.error('Update user error:', error);
         res.status(500).json({ error: 'Failed to update user' });

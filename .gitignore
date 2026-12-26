@@ -21,12 +21,24 @@ build/
 .DS_Store
 Thumbs.db
 
-# Environment
+# Environment & Secrets
 .env
+.env.*
+!.env.example
 .env.local
 .env.development.local
 .env.test.local
 .env.production.local
+*.key
+*.pem
+.dbkey
+.secret_key
+.agents/rules.json
+
+# Databases & Python venv
+*.db
+*.sqlite*
+.venv/
 
 # Logs
 npm-debug.log*
