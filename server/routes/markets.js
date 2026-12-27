@@ -1,88 +1,253 @@
 import express from 'express';
 import { v4 as uuidv4 } from 'uuid';
-import { getDb, saveDb, getFirst, getAll } from '../db.js';
+import { getDb, saveDb, getFirst, getAll, ensureUserWallet } from '../db.js';
+import {
+    LMSR_B,
+    normalizeGameMode,
+    evaluateBoardState,
+    calculateBuyQuote,
+    calculateSellQuote,
+} from '../../shared/gameModes.js';
 
 const router = express.Router();
 
-// LMSR Constants
-const DEFAULT_LIQUIDITY = 100;
-const CORRELATION_FACTOR = 1.2;
-const PAYOUT_PER_SHARE = 100;
-
-// LMSR Functions
-const lmsrCost = (yesShares, noShares, liquidity = DEFAULT_LIQUIDITY) => {
-    const b = liquidity;
-    return b * Math.log(Math.exp(yesShares / b) + Math.exp(noShares / b));
-};
-
-const getYesPrice = (yesShares, noShares, liquidity = DEFAULT_LIQUIDITY) => {
-    const b = liquidity;
-    const expYes = Math.exp(yesShares / b);
-    const expNo = Math.exp(noShares / b);
-    return expYes / (expYes + expNo);
-};
-
-const calculateBuyCost = (yesShares, noShares, direction, shares, liquidity = DEFAULT_LIQUIDITY) => {
-    const costBefore = lmsrCost(yesShares, noShares, liquidity);
-    let costAfter;
-    if (direction === 'YES') {
-        costAfter = lmsrCost(yesShares + shares, noShares, liquidity);
-    } else {
-        costAfter = lmsrCost(yesShares, noShares + shares, liquidity);
+function safeJsonParse(value, fallback) {
+    try {
+        const parsed = JSON.parse(value);
+        return parsed ?? fallback;
+    } catch {
+        return fallback;
     }
-    return costAfter - costBefore;
-};
+}
 
-const getBingoLines = () => [
-    [0, 1, 2], [3, 4, 5], [6, 7, 8], // Rows
-    [0, 3, 6], [1, 4, 7], [2, 5, 8], // Cols
-    [0, 4, 8], [2, 4, 6], // Diagonals
-];
+function round4(n) {
+    return Math.round(n * 10000) / 10000;
+}
 
-// GET /api/markets/:bingoId - Get market state for a bingo
+function parseSquare(row) {
+    const currentPrice = Number(row.current_price ?? 0.5);
+    return {
+        id: row.id,
+        bingoId: row.bingo_id,
+        position: row.position,
+        description: row.description,
+        initialProbability: Number(row.initial_probability ?? 0.5),
+        status: row.status || 'open',
+        currentPrice,
+        yesPrice: currentPrice,
+        noPrice: round4(1 - currentPrice),
+        yesShares: Number(row.yes_shares) || 0,
+        noShares: Number(row.no_shares) || 0,
+        liquidity: Number(row.liquidity) || LMSR_B,
+        volume: Number(row.volume) || 0,
+        resolvedOutcome: row.resolved_outcome === undefined ? null : row.resolved_outcome,
+    };
+}
+
+function parseDerivedMarket(row) {
+    let positions = safeJsonParse(row.square_positions, []);
+    if (!Array.isArray(positions)) positions = [];
+    const currentPrice = Number(row.current_price ?? 0.25);
+    return {
+        id: row.id,
+        bingoId: row.bingo_id,
+        marketType: row.market_type,
+        code: row.code,
+        label: row.label,
+        squarePositions: positions,
+        multiplier: Number(row.multiplier ?? 1),
+        initialProbability: Number(row.initial_probability ?? 0.25),
+        currentPrice,
+        yesPrice: currentPrice,
+        noPrice: round4(1 - currentPrice),
+        yesShares: Number(row.yes_shares) || 0,
+        noShares: Number(row.no_shares) || 0,
+        liquidity: Number(row.liquidity) || LMSR_B,
+        volume: Number(row.volume) || 0,
+        status: row.status || 'open',
+        resolvedOutcome: row.resolved_outcome === undefined ? null : row.resolved_outcome,
+    };
+}
+
+// Resolve a market id to either a square or a derived market
+function findMarket(db, marketId) {
+    const square = getFirst(db.exec('SELECT * FROM bingo_squares WHERE id = ?', [marketId]));
+    if (square) {
+        return {
+            kind: 'square',
+            id: square.id,
+            row: square,
+            bingoId: square.bingo_id,
+            marketType: 'square',
+            code: null,
+            label: square.description,
+            multiplier: 1,
+            positions: [square.position],
+            status: square.status || 'open',
+            resolvedOutcome: square.resolved_outcome === undefined ? null : square.resolved_outcome,
+            liquidity: Number(square.liquidity) || LMSR_B,
+            yesShares: Number(square.yes_shares) || 0,
+            noShares: Number(square.no_shares) || 0,
+            currentPrice: Number(square.current_price ?? 0.5),
+            volume: Number(square.volume) || 0,
+        };
+    }
+
+    const dm = getFirst(db.exec('SELECT * FROM bingo_derived_markets WHERE id = ?', [marketId]));
+    if (dm) {
+        let positions = safeJsonParse(dm.square_positions, []);
+        if (!Array.isArray(positions)) positions = [];
+        return {
+            kind: 'derived',
+            id: dm.id,
+            row: dm,
+            bingoId: dm.bingo_id,
+            marketType: dm.market_type,
+            code: dm.code,
+            label: dm.label,
+            multiplier: Number(dm.multiplier ?? 1),
+            positions,
+            status: dm.status || 'open',
+            resolvedOutcome: dm.resolved_outcome === undefined ? null : dm.resolved_outcome,
+            liquidity: Number(dm.liquidity) || LMSR_B,
+            yesShares: Number(dm.yes_shares) || 0,
+            noShares: Number(dm.no_shares) || 0,
+            currentPrice: Number(dm.current_price ?? 0.25),
+            volume: Number(dm.volume) || 0,
+        };
+    }
+
+    return null;
+}
+
+function getNetShares(db, userId, marketId, direction) {
+    const row = getFirst(db.exec(
+        `SELECT COALESCE(SUM(CASE WHEN UPPER(COALESCE(side, 'BUY')) = 'SELL' THEN -amount ELSE amount END), 0) AS net
+         FROM trades
+         WHERE user_id = ? AND UPPER(direction) = ? AND (market_id = ? OR square_id = ?)`,
+        [userId, direction, marketId, marketId]
+    ));
+    return Math.max(0, Number(row?.net) || 0);
+}
+
+function updateMarketBook(db, market, newYes, newNo, newPrice, volumeDelta) {
+    if (market.kind === 'square') {
+        db.run(
+            `UPDATE bingo_squares
+             SET yes_shares = ?, no_shares = ?, current_price = ?, volume = COALESCE(volume, 0) + ?
+             WHERE id = ?`,
+            [newYes, newNo, newPrice, volumeDelta, market.id]
+        );
+    } else {
+        db.run(
+            `UPDATE bingo_derived_markets
+             SET yes_shares = ?, no_shares = ?, current_price = ?, volume = COALESCE(volume, 0) + ?
+             WHERE id = ?`,
+            [newYes, newNo, newPrice, volumeDelta, market.id]
+        );
+    }
+    if (volumeDelta > 0) {
+        db.run(
+            'UPDATE bingos SET total_volume = COALESCE(total_volume, 0) + ? WHERE id = ?',
+            [volumeDelta, market.bingoId]
+        );
+    }
+}
+
+function buildMarketPayload(market, newYes, newNo, newPrice, volumeDelta) {
+    return {
+        id: market.id,
+        marketId: market.id,
+        bingoId: market.bingoId,
+        kind: market.kind,
+        marketKind: market.kind === 'square' ? 'square' : market.marketType,
+        marketType: market.marketType,
+        code: market.code,
+        label: market.label,
+        description: market.kind === 'square' ? market.label : undefined,
+        squarePositions: market.positions,
+        multiplier: market.multiplier,
+        yesShares: newYes,
+        noShares: newNo,
+        currentPrice: newPrice,
+        yesPrice: newPrice,
+        noPrice: round4(1 - newPrice),
+        volume: market.volume + volumeDelta,
+        liquidity: market.liquidity,
+        status: 'open',
+        resolvedOutcome: market.resolvedOutcome,
+    };
+}
+
+function emitMarketUpdate(req, payload) {
+    const io = req.app.get('io');
+    if (!io) return;
+    try {
+        if (typeof io.to === 'function' && payload.bingoId) {
+            io.to(`market:${payload.bingoId}`).emit('market_update', payload);
+        }
+    } catch (err) {
+        console.error('Socket emit error:', err.message);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// GET /api/markets/:bingoId — squares + derived markets + board state
+// ---------------------------------------------------------------------------
 router.get('/:bingoId', (req, res) => {
     try {
         const db = getDb();
-        const squares = getAll(db.exec(
+        const bingo = getFirst(db.exec('SELECT * FROM bingos WHERE id = ?', [req.params.bingoId]));
+        const rawSquares = getAll(db.exec(
             'SELECT * FROM bingo_squares WHERE bingo_id = ? ORDER BY position ASC',
             [req.params.bingoId]
         ));
+        const rawDerived = getAll(db.exec(
+            'SELECT * FROM bingo_derived_markets WHERE bingo_id = ? ORDER BY rowid ASC',
+            [req.params.bingoId]
+        ));
 
-        if (squares.length === 0) {
+        if (!bingo && rawSquares.length === 0 && rawDerived.length === 0) {
             return res.status(404).json({ error: 'No squares found' });
         }
 
-        // Calculate derived probabilities
-        const prices = squares.map(s => s.current_price || 0.5);
-        const lines = getBingoLines().map((indices, i) => {
-            const linePrices = indices.map(idx => prices[idx] || 0.5);
-            const prob = linePrices.reduce((acc, p) => acc * p, 1) * CORRELATION_FACTOR;
-            return {
-                index: i,
-                squares: indices,
-                probability: Math.min(prob, 0.99),
-                type: i < 3 ? 'row' : i < 6 ? 'column' : 'diagonal',
-            };
-        });
+        const gridSize = Number(bingo?.grid_size) || Math.round(Math.sqrt(rawSquares.length)) || 3;
+        const gameMode = normalizeGameMode(bingo?.game_mode);
 
-        const blackoutProb = prices.reduce((acc, p) => acc * p, 1) * Math.pow(CORRELATION_FACTOR, 3);
+        let effectiveStatus = bingo?.status || 'open';
+        if (effectiveStatus === 'open' && bingo?.ends_at && new Date(bingo.ends_at) < new Date()) {
+            effectiveStatus = 'pending_result';
+        }
 
         res.json({
-            squares: squares.map(s => ({
-                id: s.id,
-                position: s.position,
-                description: s.description,
-                status: s.status,
-                yesPrice: s.current_price || 0.5,
-                noPrice: 1 - (s.current_price || 0.5),
-                yesShares: s.yes_shares || 0,
-                noShares: s.no_shares || 0,
-                resolvedOutcome: s.resolved_outcome,
-            })),
+            bingoId: req.params.bingoId,
+            bingo: bingo || null,
+            gameMode,
+            gridSize,
+            status: effectiveStatus,
+            squares: rawSquares.map(parseSquare),
+            derivedMarkets: rawDerived.map(parseDerivedMarket),
             derived: {
-                lines,
-                blackout: Math.min(blackoutProb, 0.5),
-            }
+                lines: rawDerived
+                    .filter(dm => ['row', 'col', 'diag'].includes(dm.market_type))
+                    .map(dm => {
+                        const parsed = parseDerivedMarket(dm);
+                        return {
+                            index: parsed.code,
+                            code: parsed.code,
+                            squares: parsed.squarePositions,
+                            probability: parsed.currentPrice,
+                            type: parsed.marketType,
+                            id: parsed.id,
+                            label: parsed.label,
+                        };
+                    }),
+                blackout: (() => {
+                    const fb = rawDerived.find(dm => dm.market_type === 'full_board');
+                    return fb ? Number(fb.current_price) : 0;
+                })(),
+            },
+            boardState: evaluateBoardState(rawSquares, gridSize),
         });
     } catch (error) {
         console.error('Get markets error:', error);
@@ -90,125 +255,332 @@ router.get('/:bingoId', (req, res) => {
     }
 });
 
-// POST /api/markets/:squareId/trade - Buy shares
-router.post('/:squareId/trade', (req, res) => {
+// ---------------------------------------------------------------------------
+// GET /api/markets/:marketId/price — quote for squares AND derived markets
+// ---------------------------------------------------------------------------
+router.get('/:marketId/price', (req, res) => {
     try {
         const db = getDb();
-        const { userId, direction, shares } = req.body;
-
-        if (!userId || !direction || !shares || shares <= 0) {
-            return res.status(400).json({ error: 'Invalid request' });
+        const market = findMarket(db, req.params.marketId);
+        if (!market) {
+            return res.status(404).json({ error: 'Market not found' });
         }
 
+        let shares = Number(req.query.shares ?? req.query.amount ?? 1);
+        if (!Number.isFinite(shares) || shares <= 0) shares = 1;
+
+        let direction = String(req.query.direction || 'YES').toUpperCase();
+        if (direction !== 'YES' && direction !== 'NO') direction = 'YES';
+
+        const side = String(req.query.side || 'BUY').toUpperCase() === 'SELL' ? 'SELL' : 'BUY';
+
+        const qYes = market.yesShares;
+        const qNo = market.noShares;
+        const liquidity = market.liquidity || LMSR_B;
+
+        const payload = {
+            marketId: market.id,
+            marketKind: market.kind === 'square' ? 'square' : market.marketType,
+            marketType: market.marketType,
+            currentPrice: market.currentPrice,
+            marketStatus: market.status,
+            direction,
+            side,
+            shares,
+        };
+
+        if (side === 'BUY') {
+            const quote = calculateBuyQuote(qYes, qNo, direction, shares, liquidity);
+            Object.assign(payload, quote, {
+                cost: quote.costCoins,
+                costCoins: quote.costCoins,
+                proceeds: 0,
+                proceedsCoins: 0,
+                pricePerShare: quote.avgPrice,
+            });
+        } else {
+            const quote = calculateSellQuote(qYes, qNo, direction, shares, liquidity);
+            Object.assign(payload, quote, {
+                cost: 0,
+                costCoins: 0,
+                proceeds: quote.proceedsCoins,
+                proceedsCoins: quote.proceedsCoins,
+                pricePerShare: quote.avgPrice,
+                maxPayout: shares * 100,
+            });
+        }
+
+        // Optional user context (max shares sellable / net position)
+        if (req.query.userId) {
+            const netYes = getNetShares(db, req.query.userId, market.id, 'YES');
+            const netNo = getNetShares(db, req.query.userId, market.id, 'NO');
+            payload.userPosition = {
+                YES: netYes,
+                NO: netNo,
+                availableShares: direction === 'YES' ? netYes : netNo,
+            };
+        }
+
+        res.json(payload);
+    } catch (error) {
+        console.error('Get price error:', error);
+        res.status(500).json({ error: 'Failed to get price' });
+    }
+});
+
+// ---------------------------------------------------------------------------
+// POST /api/markets/:marketId/trade — unified LMSR BUY & SELL
+// ---------------------------------------------------------------------------
+router.post('/:marketId/trade', (req, res) => {
+    try {
+        const db = getDb();
+        const marketId = req.params.marketId;
+        const {
+            userId,
+            direction: rawDirection,
+            side: rawSide,
+            shares: rawShares,
+            amount: rawAmount,
+        } = req.body || {};
+
+        const shares = Number(rawShares ?? rawAmount);
+        if (!userId || !Number.isFinite(shares) || shares <= 0) {
+            return res.status(400).json({ error: 'Invalid request: userId and positive shares are required' });
+        }
+
+        const direction = String(rawDirection || '').toUpperCase();
         if (direction !== 'YES' && direction !== 'NO') {
             return res.status(400).json({ error: 'Direction must be YES or NO' });
         }
 
-        // Get square
-        const square = getFirst(db.exec('SELECT * FROM bingo_squares WHERE id = ?', [req.params.squareId]));
-        if (!square) {
-            return res.status(404).json({ error: 'Square not found' });
+        const side = String(rawSide || 'BUY').toUpperCase();
+        if (side !== 'BUY' && side !== 'SELL') {
+            return res.status(400).json({ error: 'Side must be BUY or SELL' });
         }
 
-        if (square.status !== 'open') {
-            return res.status(400).json({ error: 'Market is closed' });
+        const market = findMarket(db, marketId);
+        if (!market) {
+            return res.status(404).json({ error: 'Market not found' });
         }
 
-        const yesShares = square.yes_shares || 0;
-        const noShares = square.no_shares || 0;
-        const liquidity = square.liquidity || DEFAULT_LIQUIDITY;
-
-        // Calculate cost
-        const rawCost = calculateBuyCost(yesShares, noShares, direction, shares, liquidity);
-        const cost = Math.ceil(rawCost * PAYOUT_PER_SHARE);
-
-        // Check wallet
-        const wallet = getFirst(db.exec('SELECT * FROM wallets WHERE user_id = ?', [userId]));
-        const walletCoins = wallet ? Number(wallet.coins) : 0;
-
-        console.log(`Trade check: User ${userId} has ${walletCoins} coins. Cost is ${cost}. Result: ${walletCoins < cost}`);
-
-        if (!wallet || walletCoins < cost) {
-            return res.status(400).json({ error: 'Insufficient funds', cost, balance: walletCoins });
+        // Reject if market or parent bingo is already resolved
+        const marketResolved = ['resolved', 'settled', 'ended', 'closed'].includes(String(market.status || '').toLowerCase())
+            || (market.resolvedOutcome !== null && market.resolvedOutcome !== undefined);
+        if (marketResolved) {
+            return res.status(400).json({ error: 'Market is resolved and no longer tradable' });
         }
 
-        // Deduct coins
-        db.run('UPDATE wallets SET coins = ? WHERE user_id = ?', [wallet.coins - cost, userId]);
+        const bingo = getFirst(db.exec('SELECT * FROM bingos WHERE id = ?', [market.bingoId]));
+        if (!bingo) {
+            return res.status(404).json({ error: 'Parent bingo not found' });
+        }
+        if (['resolved', 'ended', 'finalized'].includes(String(bingo.status || '').toLowerCase())) {
+            return res.status(400).json({ error: 'Parent bingo is resolved and no longer tradable' });
+        }
 
-        // Update shares
-        const newYesShares = direction === 'YES' ? yesShares + shares : yesShares;
-        const newNoShares = direction === 'NO' ? noShares + shares : noShares;
-        const newPrice = getYesPrice(newYesShares, newNoShares, liquidity);
+        const qYes = market.yesShares;
+        const qNo = market.noShares;
+        const liquidity = market.liquidity || LMSR_B;
+        const now = new Date().toISOString();
+        const marketKind = market.kind === 'square' ? 'square' : market.marketType;
+        const squareIdForTrade = market.id; // keeps NOT NULL legacy constraint satisfied for derived markets too
 
-        db.run(`UPDATE bingo_squares SET yes_shares = ?, no_shares = ?, current_price = ? WHERE id = ?`,
-            [newYesShares, newNoShares, newPrice, req.params.squareId]);
+        let wallet = ensureUserWallet(userId, 1000);
+        const walletCoins = Number(wallet?.coins) || 0;
 
-        // Record trade
-        const tradeId = uuidv4();
-        db.run(`INSERT INTO trades (id, user_id, square_id, direction, amount, price_at_trade, timestamp)
-                VALUES (?, ?, ?, ?, ?, ?, ?)`, [
-            tradeId, userId, req.params.squareId, direction, shares, newPrice, new Date().toISOString()
-        ]);
+        let quote;
+        let newBalance;
+        let newYes;
+        let newNo;
+        let newPrice;
+        let volumeDelta;
+        let trade;
+        let volumeMetric;
 
-        // Record transaction
-        const metadata = JSON.stringify({ bingoId: req.params.bingoId || 'unknown' }); // Wait, square trade doesn't have bingoId in params? 
-        // We need to look it up from the square or params. 
-        // The API route is POST /api/markets/:squareId/trade
-        // squareId is unique. We fetched 'square' earlier. `square.bingo_id` exists.
+        if (side === 'BUY') {
+            quote = calculateBuyQuote(qYes, qNo, direction, shares, liquidity);
 
-        const txMetadata = JSON.stringify({ bingoId: square.bingo_id });
+            if (walletCoins < quote.costCoins) {
+                return res.status(400).json({
+                    error: 'Insufficient funds',
+                    cost: quote.costCoins,
+                    balance: walletCoins,
+                });
+            }
 
-        db.run(`INSERT INTO transactions (id, user_id, type, amount, description, timestamp, metadata)
-                VALUES (?, ?, ?, ?, ?, ?, ?)`, [
-            uuidv4(), userId, 'spend', cost, `${direction} ${shares} shares @ ${Math.round(newPrice * 100)}% on ${square.description}`, new Date().toISOString(), txMetadata
-        ]);
+            newBalance = walletCoins - quote.costCoins;
+            db.run('UPDATE wallets SET coins = ? WHERE user_id = ?', [newBalance, userId]);
+
+            newYes = quote.newYesShares;
+            newNo = quote.newNoShares;
+            newPrice = quote.newPrice;
+            volumeDelta = quote.costCoins;
+            volumeMetric = Math.max(1, Math.round(shares));
+
+            const tradeId = uuidv4();
+            db.run(
+                `INSERT INTO trades
+                    (id, user_id, bingo_id, market_id, square_id, market_kind, side, direction, amount,
+                     price_at_trade, cost_coins, payout, resolved, timestamp)
+                 VALUES (?, ?, ?, ?, ?, ?, 'BUY', ?, ?, ?, ?, 0, 0, ?)`,
+                [
+                    tradeId,
+                    userId,
+                    market.bingoId,
+                    market.id,
+                    squareIdForTrade,
+                    marketKind,
+                    direction,
+                    shares,
+                    quote.avgPrice,
+                    quote.costCoins,
+                    now,
+                ]
+            );
+
+            db.run(
+                `INSERT INTO transactions (id, user_id, type, amount, description, timestamp)
+                 VALUES (?, ?, 'spend', ?, ?, ?)`,
+                [
+                    uuidv4(),
+                    userId,
+                    quote.costCoins,
+                    `BUY ${direction} ${shares} shares @ ${Math.round(quote.avgPrice * 100)}% on ${market.label}`,
+                    now,
+                ]
+            );
+
+            trade = {
+                id: tradeId,
+                userId,
+                bingoId: market.bingoId,
+                marketId: market.id,
+                squareId: squareIdForTrade,
+                marketKind,
+                side: 'BUY',
+                direction,
+                shares,
+                amount: shares,
+                costCoins: quote.costCoins,
+                proceedsCoins: 0,
+                priceAtTrade: quote.avgPrice,
+                payout: 0,
+                resolved: false,
+                timestamp: now,
+            };
+        } else {
+            const netShares = getNetShares(db, userId, market.id, direction);
+            if (shares > netShares + 1e-9) {
+                return res.status(400).json({
+                    error: 'Insufficient shares to sell',
+                    available: netShares,
+                    requested: shares,
+                });
+            }
+
+            quote = calculateSellQuote(qYes, qNo, direction, shares, liquidity);
+
+            newBalance = walletCoins + quote.proceedsCoins;
+            db.run('UPDATE wallets SET coins = ? WHERE user_id = ?', [newBalance, userId]);
+
+            newYes = quote.newYesShares;
+            newNo = quote.newNoShares;
+            newPrice = quote.newPrice;
+            volumeDelta = quote.proceedsCoins;
+            volumeMetric = Math.max(1, Math.round(shares));
+
+            const tradeId = uuidv4();
+            db.run(
+                `INSERT INTO trades
+                    (id, user_id, bingo_id, market_id, square_id, market_kind, side, direction, amount,
+                     price_at_trade, cost_coins, payout, resolved, timestamp)
+                 VALUES (?, ?, ?, ?, ?, ?, 'SELL', ?, ?, ?, 0, ?, 1, ?)`,
+                [
+                    tradeId,
+                    userId,
+                    market.bingoId,
+                    market.id,
+                    squareIdForTrade,
+                    marketKind,
+                    direction,
+                    shares,
+                    quote.avgPrice,
+                    quote.proceedsCoins,
+                    now,
+                ]
+            );
+
+            db.run(
+                `INSERT INTO transactions (id, user_id, type, amount, description, timestamp)
+                 VALUES (?, ?, 'earn', ?, ?, ?)`,
+                [
+                    uuidv4(),
+                    userId,
+                    quote.proceedsCoins,
+                    `SELL ${direction} ${shares} shares @ ${Math.round(quote.avgPrice * 100)}% on ${market.label}`,
+                    now,
+                ]
+            );
+
+            trade = {
+                id: tradeId,
+                userId,
+                bingoId: market.bingoId,
+                marketId: market.id,
+                squareId: squareIdForTrade,
+                marketKind,
+                side: 'SELL',
+                direction,
+                shares,
+                amount: shares,
+                costCoins: 0,
+                proceedsCoins: quote.proceedsCoins,
+                priceAtTrade: quote.avgPrice,
+                payout: quote.proceedsCoins,
+                resolved: true,
+                timestamp: now,
+            };
+        }
+
+        // Update market book + volume + price history
+        updateMarketBook(db, market, newYes, newNo, newPrice, volumeDelta);
+
+        db.run(
+            `INSERT INTO price_history (id, bingo_id, market_id, price, volume, timestamp)
+             VALUES (?, ?, ?, ?, ?, ?)`,
+            [uuidv4(), market.bingoId, market.id, newPrice, volumeMetric, now]
+        );
 
         saveDb();
 
+        const updatedMarket = buildMarketPayload(market, newYes, newNo, newPrice, volumeDelta);
+
+        emitMarketUpdate(req, {
+            bingoId: market.bingoId,
+            type: 'trade',
+            marketId: market.id,
+            marketKind,
+            side,
+            direction,
+            shares,
+            trade,
+            quote,
+            market: updatedMarket,
+            newPrice,
+            yesPrice: newPrice,
+            noPrice: round4(1 - newPrice),
+        });
+
         res.json({
             success: true,
-            tradeId,
-            cost,
-            newBalance: wallet.coins - cost,
-            newPrice,
-            shares,
+            trade,
+            quote: { ...quote, side, direction, shares, avgPrice: quote.avgPrice },
+            market: updatedMarket,
+            newBalance,
         });
     } catch (error) {
         console.error('Trade error:', error);
-        res.status(500).json({ error: 'Failed to execute trade' });
-    }
-});
-
-// GET /api/markets/:squareId/price - Get current price quote
-router.get('/:squareId/price', (req, res) => {
-    try {
-        const db = getDb();
-        const shares = parseInt(req.query.shares) || 1;
-        const direction = req.query.direction || 'YES';
-
-        const square = getFirst(db.exec('SELECT * FROM bingo_squares WHERE id = ?', [req.params.squareId]));
-        if (!square) {
-            return res.status(404).json({ error: 'Square not found' });
-        }
-
-        const yesShares = square.yes_shares || 0;
-        const noShares = square.no_shares || 0;
-        const liquidity = square.liquidity || DEFAULT_LIQUIDITY;
-
-        const rawCost = calculateBuyCost(yesShares, noShares, direction, shares, liquidity);
-        const cost = Math.ceil(rawCost * PAYOUT_PER_SHARE);
-        const currentPrice = getYesPrice(yesShares, noShares, liquidity);
-
-        res.json({
-            currentPrice,
-            direction,
-            shares,
-            cost,
-            pricePerShare: cost / shares,
-        });
-    } catch (error) {
-        console.error('Get price error:', error);
-        res.status(500).json({ error: 'Failed to get price' });
+        res.status(500).json({ error: 'Failed to execute trade', details: error.message });
     }
 });
 

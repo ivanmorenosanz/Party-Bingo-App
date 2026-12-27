@@ -1,104 +1,117 @@
 import { useState } from 'react';
-import { Routes, Route, Navigate } from 'react-router-dom';
-import { useAuth } from './context/AuthContext';
-import { Briefcase } from 'lucide-react';
-import BingoBackground from './components/layout/BingoBackground';
+import { Routes, Route, Navigate, useLocation } from 'react-router-dom';
+import AppShell from './components/layout/AppShell';
 import PositionsPanel from './components/trading/PositionsPanel';
 
-// Pages
+// Auth pages (rendered inside AppShell with hideChrome)
 import WelcomePage from './pages/auth/WelcomePage';
 import LoginPage from './pages/auth/LoginPage';
 import SignupPage from './pages/auth/SignupPage';
+
+// Markets / home
 import HomePage from './pages/home/HomePage';
+import BingoDetailPage from './pages/community/BingoDetailPage';
+
+// Rooms / create / gameplay (implemented by workers 4A/4B)
+import RoomsPage from './pages/rooms/RoomsPage';
+import CreatePage from './pages/create/CreatePage';
+import CreateBingoPage from './pages/community/CreateBingoPage';
 import CreateRoomPage from './pages/home/CreateRoomPage';
 import JoinRoomPage from './pages/home/JoinRoomPage';
 import RoomLobbyPage from './pages/gameplay/RoomLobbyPage';
 import GameplayPage from './pages/gameplay/GameplayPage';
-import LeaguesPage from './pages/leagues/LeaguesPage';
-import LeagueDetailPage from './pages/leagues/LeagueDetailPage';
-import CreateLeaguePage from './pages/leagues/CreateLeaguePage';
-import CommunityPage from './pages/community/CommunityPage';
-import BingoDetailPage from './pages/community/BingoDetailPage';
-// import BingoDetailPage from './pages/community/DebugBingoDetailPage';
-import CreateBingoPage from './pages/community/CreateBingoPage';
-import ShopPage from './pages/shop/ShopPage';
-import MarketplacePage from './pages/shop/MarketplacePage';
-import ProfilePage from './pages/profile/ProfilePage';
-import RewardsPage from './pages/profile/RewardsPage';
-import NewsPage from './pages/news/NewsPage';
-import LeaderboardPage from './pages/leaderboard/LeaderboardPage';
 
-function ProtectedRoute({ children }) {
-    const { isAuthenticated } = useAuth();
-    return isAuthenticated ? children : <Navigate to="/welcome" replace />;
-}
+// Portfolio / leaderboard / profile
+import PortfolioPage from './pages/portfolio/PortfolioPage';
+import LeaderboardPage from './pages/leaderboard/LeaderboardPage';
+import ProfilePage from './pages/profile/ProfilePage';
+
+const AUTH_PATHS = ['/welcome', '/login', '/signup'];
 
 function App() {
-    const { isAuthenticated } = useAuth();
+    const location = useLocation();
     const [showPositions, setShowPositions] = useState(false);
+    const [searchQuery, setSearchQuery] = useState('');
+
+    const isAuthRoute = AUTH_PATHS.includes(location.pathname);
 
     return (
-        <div className="min-h-screen relative">
-            <BingoBackground />
+        <AppShell
+            hideChrome={isAuthRoute}
+            onOpenPositions={() => setShowPositions(true)}
+            searchQuery={searchQuery}
+            onSearchChange={setSearchQuery}
+        >
+            <Routes>
+                {/* Auth routes */}
+                <Route path="/welcome" element={<WelcomePage />} />
+                <Route path="/login" element={<LoginPage />} />
+                <Route path="/signup" element={<SignupPage />} />
 
-            {/* Global Positions Panel */}
-            {isAuthenticated && (
-                <>
-                    <PositionsPanel isOpen={showPositions} onClose={() => setShowPositions(false)} />
-                    <button
-                        onClick={() => setShowPositions(!showPositions)}
-                        className="fixed bottom-24 right-4 bg-amber-500 text-white p-3 rounded-full shadow-lg hover:bg-amber-600 transition-transform active:scale-95 z-40 border-2 border-amber-400"
-                        title="My Portfolio"
-                    >
-                        <Briefcase size={24} />
-                    </button>
-                </>
-            )}
+                {/* Public markets */}
+                <Route
+                    path="/"
+                    element={
+                        <HomePage
+                            searchQuery={searchQuery}
+                            onSearchChange={setSearchQuery}
+                            onResetSearch={() => setSearchQuery('')}
+                        />
+                    }
+                />
+                <Route
+                    path="/markets"
+                    element={
+                        <HomePage
+                            searchQuery={searchQuery}
+                            onSearchChange={setSearchQuery}
+                            onResetSearch={() => setSearchQuery('')}
+                        />
+                    }
+                />
+                <Route
+                    path="/community"
+                    element={
+                        <HomePage
+                            searchQuery={searchQuery}
+                            onSearchChange={setSearchQuery}
+                            onResetSearch={() => setSearchQuery('')}
+                        />
+                    }
+                />
+                <Route path="/market/:id" element={<BingoDetailPage />} />
+                <Route path="/community/:id" element={<BingoDetailPage />} />
 
-            <div className="relative z-10">
-                <Routes>
-                    {/* Auth Routes */}
-                    <Route path="/welcome" element={isAuthenticated ? <Navigate to="/" replace /> : <WelcomePage />} />
-                    <Route path="/login" element={isAuthenticated ? <Navigate to="/" replace /> : <LoginPage />} />
-                    <Route path="/signup" element={isAuthenticated ? <Navigate to="/" replace /> : <SignupPage />} />
+                {/* Live rooms, creation, gameplay */}
+                <Route path="/rooms" element={<RoomsPage />} />
+                <Route path="/create" element={<CreatePage />} />
+                <Route path="/create-bingo" element={<CreateBingoPage />} />
+                <Route path="/create-room" element={<CreateRoomPage />} />
+                <Route path="/join-room" element={<JoinRoomPage />} />
+                <Route path="/room/:code" element={<RoomLobbyPage />} />
+                <Route path="/play/:code" element={<GameplayPage />} />
 
-                    {/* Protected Routes */}
-                    <Route path="/" element={<ProtectedRoute><HomePage /></ProtectedRoute>} />
-                    <Route path="/create-room" element={<ProtectedRoute><CreateRoomPage /></ProtectedRoute>} />
-                    <Route path="/join-room" element={<ProtectedRoute><JoinRoomPage /></ProtectedRoute>} />
-                    <Route path="/room/:code" element={<ProtectedRoute><RoomLobbyPage /></ProtectedRoute>} />
-                    <Route path="/play/:code" element={<ProtectedRoute><GameplayPage /></ProtectedRoute>} />
+                {/* Portfolio, leaderboard, profile */}
+                <Route path="/portfolio" element={<PortfolioPage />} />
+                <Route path="/leaderboard" element={<LeaderboardPage />} />
+                <Route path="/profile" element={<ProfilePage />} />
+                <Route path="/profile/:userId" element={<ProfilePage />} />
 
-                    {/* Leagues */}
-                    <Route path="/leagues" element={<ProtectedRoute><LeaguesPage /></ProtectedRoute>} />
-                    <Route path="/leagues/:id" element={<ProtectedRoute><LeagueDetailPage /></ProtectedRoute>} />
-                    <Route path="/create-league" element={<ProtectedRoute><CreateLeaguePage /></ProtectedRoute>} />
+                {/* Legacy routes -> canonical destinations */}
+                <Route path="/leagues" element={<Navigate to="/leaderboard" replace />} />
+                <Route path="/leagues/:id" element={<Navigate to="/leaderboard" replace />} />
+                <Route path="/create-league" element={<Navigate to="/" replace />} />
+                <Route path="/shop" element={<Navigate to="/" replace />} />
+                <Route path="/marketplace" element={<Navigate to="/" replace />} />
+                <Route path="/news" element={<Navigate to="/" replace />} />
+                <Route path="/rewards" element={<Navigate to="/" replace />} />
 
-                    {/* Community */}
-                    <Route path="/community" element={<ProtectedRoute><CommunityPage /></ProtectedRoute>} />
-                    <Route path="/community/:id" element={<ProtectedRoute><BingoDetailPage /></ProtectedRoute>} />
-                    <Route path="/create-bingo" element={<ProtectedRoute><CreateBingoPage /></ProtectedRoute>} />
+                {/* Fallback */}
+                <Route path="*" element={<Navigate to="/" replace />} />
+            </Routes>
 
-                    {/* Shop */}
-                    <Route path="/shop" element={<ProtectedRoute><ShopPage /></ProtectedRoute>} />
-                    <Route path="/marketplace" element={<ProtectedRoute><MarketplacePage /></ProtectedRoute>} />
-
-                    {/* News */}
-                    <Route path="/news" element={<ProtectedRoute><NewsPage /></ProtectedRoute>} />
-
-                    {/* Leaderboard */}
-                    <Route path="/leaderboard" element={<ProtectedRoute><LeaderboardPage /></ProtectedRoute>} />
-
-                    {/* Profile */}
-                    <Route path="/profile" element={<ProtectedRoute><ProfilePage /></ProtectedRoute>} />
-                    <Route path="/profile/:userId" element={<ProtectedRoute><ProfilePage /></ProtectedRoute>} />
-                    <Route path="/rewards" element={<ProtectedRoute><RewardsPage /></ProtectedRoute>} />
-
-                    {/* Fallback */}
-                    <Route path="*" element={<Navigate to="/" replace />} />
-                </Routes>
-            </div>
-        </div>
+            <PositionsPanel isOpen={showPositions} onClose={() => setShowPositions(false)} />
+        </AppShell>
     );
 }
 

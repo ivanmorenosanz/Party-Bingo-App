@@ -1,170 +1,288 @@
-import { useState, useEffect } from 'react';
-import { useNavigate } from 'react-router-dom';
-import { Users, QrCode, Coins } from 'lucide-react';
-import Header from '../../components/navigation/Header';
-import { useGame } from '../../context/GameContext';
+import { useEffect, useRef, useState } from 'react';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import { AlertCircle, ArrowLeft, ArrowRight, Hash, Loader2, User } from 'lucide-react';
+
 import { useAuth } from '../../context/AuthContext';
-import { useWallet } from '../../context/WalletContext';
-import { COMMUNITY_BINGOS } from '../../data/bingos';
+import { useGame } from '../../context/GameContext';
+import { useToast } from '../../context/ToastContext';
+
+/* -------------------------------------------------------------------------- */
+/* Helpers                                                                    */
+/* -------------------------------------------------------------------------- */
+
+function sanitizeCode(value) {
+    return String(value || '')
+        .toUpperCase()
+        .replace(/[^A-Z0-9]/g, '')
+        .slice(0, 6);
+}
+
+function checkRoomExists(socket, code) {
+    return new Promise((resolve) => {
+        if (!socket || !socket.connected) {
+            resolve({ skipped: true });
+            return;
+        }
+        let settled = false;
+        const finish = (result) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve(result || { exists: false });
+        };
+        const timer = setTimeout(() => finish({ skipped: true }), 3000);
+        try {
+            socket.emit('check_room', { code }, (response) => finish(response));
+        } catch {
+            finish({ skipped: true });
+        }
+    });
+}
+
+// Module-level dedupe so a reconnect/remount does not replay the same error toast.
+let lastHandledNotificationId = null;
+
+/* -------------------------------------------------------------------------- */
+/* JoinRoomPage                                                               */
+/* -------------------------------------------------------------------------- */
 
 export default function JoinRoomPage() {
     const navigate = useNavigate();
-    const { user } = useAuth();
-    const { joinRoom, activeGames, socket } = useGame();
-    const { spendCoins, coins } = useWallet();
-    const [roomCode, setRoomCode] = useState('');
+    const [searchParams] = useSearchParams();
+    const { user, loginAsGuest } = useAuth();
+    const { joinRoom, socket, isConnected, notification } = useGame();
+    const { toast } = useToast();
+
+    const [code, setCode] = useState(() => sanitizeCode(searchParams.get('code') || ''));
+    const [nickname, setNickname] = useState('');
     const [error, setError] = useState('');
-    const [isJoining, setIsJoining] = useState(false);
-    const [paymentModal, setPaymentModal] = useState(null);
+    const [status, setStatus] = useState('');
+    const [busy, setBusy] = useState(false);
+    const codeInputRef = useRef(null);
 
-    // Navigate when room is joined
     useEffect(() => {
-        if (isJoining && activeGames.find(g => g.code === roomCode)) {
-            navigate(`/room/${roomCode}`);
+        if (codeInputRef.current) codeInputRef.current.focus();
+    }, []);
+
+    // Surface server socket errors (e.g. "Game in progress") as toasts.
+    useEffect(() => {
+        if (!notification || notification.id === lastHandledNotificationId) return;
+        lastHandledNotificationId = notification.id;
+        if (notification.type === 'error') {
+            const message = String(notification.message || 'Something went wrong').replace(/^Error:\s*/i, '');
+            setError(message);
+            toast.error(message);
         }
-    }, [activeGames, isJoining, roomCode, navigate]);
+    }, [notification, toast]);
 
-    const executeJoin = () => {
-        const player = {
-            name: user?.username || 'Guest',
-            id: user?.id,
-            isHost: false
-        };
-
-        setIsJoining(true);
-        joinRoom(roomCode, player);
+    const handleCodeChange = (event) => {
+        setCode(sanitizeCode(event.target.value));
+        if (error) setError('');
     };
 
-    const handleJoinRoom = () => {
-        if (roomCode.length !== 6) {
-            setError('Room code must be 6 characters');
+    const handleSubmit = async (event) => {
+        event.preventDefault();
+        if (busy) return;
+
+        const normalized = sanitizeCode(code);
+        if (normalized.length !== 6) {
+            setError('Room codes are exactly 6 characters.');
             return;
         }
 
-        setIsJoining(true);
+        setBusy(true);
         setError('');
+        setStatus('Checking room…');
 
-        if (socket) {
-            socket.emit('check_room', { code: roomCode }, (response) => {
-                if (!response.exists) {
-                    setError('Room not found');
-                    setIsJoining(false);
-                    return;
-                }
+        try {
+            const preflight = await checkRoomExists(socket, normalized);
+            if (preflight && preflight.exists === false) {
+                setError(`No room found for code ${normalized}. Double-check the code with your host.`);
+                setBusy(false);
+                setStatus('');
+                return;
+            }
 
-                if (response.entryFee > 0) {
-                    setPaymentModal({
-                        name: response.name,
-                        fee: response.entryFee,
-                        type: response.type
-                    });
-                    setIsJoining(false); // Pause to get confirmation
-                } else {
-                    executeJoin();
-                }
-            });
-        } else {
-            setError('Connection error. Please try again.');
-            setIsJoining(false);
+            let activeUser = user;
+            if (!activeUser) {
+                setStatus('Starting guest session…');
+                activeUser = await loginAsGuest();
+            }
+            if (!activeUser?.id) {
+                throw new Error('Could not start a guest session. Please try again.');
+            }
+
+            const typedName = nickname.trim();
+            const displayName =
+                (!user && typedName) || activeUser.username || activeUser.name || 'Player';
+
+            const player = {
+                name: displayName,
+                id: activeUser.id,
+                userId: activeUser.id,
+                isGuest: Boolean(activeUser.isGuest),
+            };
+
+            setStatus('Joining room…');
+            joinRoom(normalized, player);
+            navigate(`/room/${normalized}`);
+        } catch (err) {
+            setError(err?.message || 'Could not join the room. Please try again.');
+            setBusy(false);
+            setStatus('');
         }
     };
 
-    const confirmPayment = () => {
-        if (coins < paymentModal.fee) {
-            setError(`Insufficient coins! You need ${paymentModal.fee} coins.`);
-            setPaymentModal(null);
-            return;
-        }
-        spendCoins(paymentModal.fee, `Entry fee for ${paymentModal.name}`);
-        setPaymentModal(null);
-        executeJoin();
-    };
-
-    const handleCodeChange = (e) => {
-        const value = e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, '');
-        setRoomCode(value);
-        setError('');
-    };
+    const canSubmit = code.length === 6 && !busy;
 
     return (
-        <div className="min-h-screen">
-            <Header title="Join Room" showBack />
+        <div className="mx-auto w-full max-w-md">
+            <Link
+                to="/rooms"
+                className="inline-flex items-center gap-1.5 rounded text-[12.5px] font-medium text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+            >
+                <ArrowLeft size={14} strokeWidth={2.1} aria-hidden="true" />
+                Back to Live Rooms
+            </Link>
 
-            <div className="p-6 flex flex-col items-center justify-center" style={{ minHeight: 'calc(100vh - 200px)' }}>
-                <div className="text-center mb-8">
-                    <div className="bg-primary-100 w-24 h-24 rounded-full flex items-center justify-center mx-auto mb-4">
-                        <Users className="text-primary-600" size={48} />
-                    </div>
-                    <h2 className="text-2xl font-bold text-gray-800 mb-2">Enter Room Code</h2>
-                    <p className="text-gray-500">Ask your host for the 6-digit code</p>
-                </div>
+            <div className="mt-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] p-5 sm:p-7">
+                <span className="inline-flex h-10 w-10 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--text-secondary)]">
+                    <Hash size={18} strokeWidth={2} aria-hidden="true" />
+                </span>
 
-                <input
-                    type="text"
-                    placeholder="ABC123"
-                    value={roomCode}
-                    onChange={handleCodeChange}
-                    maxLength={6}
-                    className="w-full max-w-xs p-4 rounded-xl border-2 border-gray-200 focus:border-primary-500 focus:outline-none text-center text-3xl font-bold tracking-[0.3em] mb-2"
-                />
+                <h1 className="mt-4 text-[20px] font-semibold leading-tight tracking-[-0.02em] text-[var(--text-primary)]">
+                    Join a Live Room
+                </h1>
+                <p className="mt-1.5 text-[13px] leading-5 text-[var(--text-secondary)]">
+                    Enter the 6-character invite code from your host. You will land in the lobby first,
+                    and the board opens as soon as the host starts the match.
+                </p>
 
-                {error && (
-                    <p className="text-red-500 text-sm mb-4">{error}</p>
-                )}
-
-                <button
-                    onClick={handleJoinRoom}
-                    disabled={roomCode.length !== 6 || isJoining}
-                    className="w-full max-w-xs btn-primary disabled:opacity-50 disabled:cursor-not-allowed mt-4 flex items-center justify-center gap-2"
-                >
-                    {isJoining ? 'Joining...' : 'Join Room'}
-                </button>
-
-                <div className="mt-8 flex items-center gap-2 text-gray-400">
-                    <div className="h-px w-12 bg-gray-300"></div>
-                    <span className="text-sm">or</span>
-                    <div className="h-px w-12 bg-gray-300"></div>
-                </div>
-
-                <button className="mt-4 flex items-center gap-2 text-primary-600 font-semibold">
-                    <QrCode size={20} />
-                    <span>Scan QR Code</span>
-                </button>
-            </div>
-
-            {/* Payment Modal */}
-            {paymentModal && (
-                <div className="fixed inset-0 bg-black/50 flex items-center justify-center z-50 p-6">
-                    <div className="bg-white p-8 rounded-3xl text-center animate-scale-in max-w-sm w-full">
-                        <div className="bg-yellow-100 w-16 h-16 rounded-full flex items-center justify-center mx-auto mb-4">
-                            <Coins className="text-yellow-600" size={32} />
-                        </div>
-                        <h3 className="text-2xl font-bold text-gray-800 mb-2">Entry Fee Required</h3>
-                        <p className="text-gray-600 mb-6">
-                            This is a competitive room. Join <strong>{paymentModal.name}</strong> for:
+                <form onSubmit={handleSubmit} className="mt-6 space-y-4" noValidate>
+                    <div>
+                        <label
+                            htmlFor="join-room-code"
+                            className="block text-[11px] font-semibold uppercase tracking-[0.08em] text-[var(--text-muted)]"
+                        >
+                            Room code
+                        </label>
+                        <input
+                            ref={codeInputRef}
+                            id="join-room-code"
+                            type="text"
+                            inputMode="text"
+                            autoComplete="off"
+                            autoCapitalize="characters"
+                            spellCheck={false}
+                            value={code}
+                            onChange={handleCodeChange}
+                            placeholder="ABC123"
+                            maxLength={6}
+                            aria-invalid={Boolean(error)}
+                            aria-describedby={error ? 'join-room-error' : undefined}
+                            className="mt-1.5 h-14 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 text-center font-mono text-[24px] font-semibold uppercase leading-none tracking-[0.36em] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:border-[var(--accent)] focus:outline-none sm:text-[26px]"
+                            style={{ paddingLeft: 'calc(0.75rem + 0.36em)' }}
+                        />
+                        <p className="mt-1.5 text-[11.5px] text-[var(--text-muted)]">
+                            6 letters or numbers, case-insensitive.
                         </p>
-                        <div className="bg-yellow-50 border border-yellow-200 rounded-xl p-4 mb-6">
-                            <span className="text-3xl font-bold text-gray-800 flex items-center justify-center gap-2">
-                                {paymentModal.fee} <Coins className="text-yellow-500" size={24} />
-                            </span>
-                        </div>
-                        <div className="space-y-3">
-                            <button
-                                onClick={confirmPayment}
-                                className="w-full btn-primary"
-                            >
-                                Pay & Join
-                            </button>
-                            <button
-                                onClick={() => setPaymentModal(null)}
-                                className="w-full py-3 text-gray-500 font-semibold"
-                            >
-                                Cancel
-                            </button>
-                        </div>
                     </div>
+
+                    {user ? (
+                        <div className="flex items-center justify-between gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 py-2.5">
+                            <span className="flex min-w-0 items-center gap-2 text-[12.5px] text-[var(--text-secondary)]">
+                                <User size={14} strokeWidth={2} aria-hidden="true" className="shrink-0" />
+                                <span className="truncate">
+                                    Joining as{' '}
+                                    <span className="font-semibold text-[var(--text-primary)]">
+                                        {user.username || 'Player'}
+                                    </span>
+                                </span>
+                            </span>
+                            {user.isGuest && (
+                                <span
+                                    className="inline-flex h-5 shrink-0 items-center rounded-full border border-[var(--border-subtle)] px-1.5 text-[10px] font-semibold uppercase tracking-[0.06em] text-[var(--text-muted)]"
+                                >
+                                    Guest
+                                </span>
+                            )}
+                        </div>
+                    ) : (
+                        <div>
+                            <label
+                                htmlFor="join-room-nickname"
+                                className="block text-[11px] font-semibold uppercase tracking-[0.08em] text-[var(--text-muted)]"
+                            >
+                                Display name <span className="font-normal normal-case tracking-normal">(optional)</span>
+                            </label>
+                            <input
+                                id="join-room-nickname"
+                                type="text"
+                                autoComplete="nickname"
+                                value={nickname}
+                                onChange={(event) => setNickname(event.target.value.slice(0, 24))}
+                                placeholder="How other players will see you"
+                                maxLength={24}
+                                className="mt-1.5 h-10 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-3 text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] transition-colors focus:border-[var(--accent)] focus:outline-none"
+                            />
+                            <p className="mt-1.5 text-[11.5px] text-[var(--text-muted)]">
+                                No account needed — we will seat you with a guest session. Leave blank to use
+                                the generated name.
+                            </p>
+                        </div>
+                    )}
+
+                    {error && (
+                        <p
+                            id="join-room-error"
+                            role="alert"
+                            className="flex items-start gap-1.5 rounded-lg border px-3 py-2.5 text-[12.5px] leading-4"
+                            style={{
+                                borderColor: 'color-mix(in srgb, var(--no) 40%, var(--border-subtle))',
+                                backgroundColor: 'var(--no-soft)',
+                                color: 'var(--no)',
+                            }}
+                        >
+                            <AlertCircle size={14} strokeWidth={2.1} aria-hidden="true" className="mt-0.5 shrink-0" />
+                            <span>{error}</span>
+                        </p>
+                    )}
+
+                    <button
+                        type="submit"
+                        disabled={!canSubmit}
+                        className="inline-flex h-11 w-full items-center justify-center gap-2 rounded-lg bg-[var(--accent)] px-4 text-[14px] font-semibold text-white transition-[filter] hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                        {busy ? (
+                            <>
+                                <Loader2 size={15} strokeWidth={2.2} className="animate-spin" aria-hidden="true" />
+                                {status || 'Joining…'}
+                            </>
+                        ) : (
+                            <>
+                                Join Room
+                                <ArrowRight size={16} strokeWidth={2.2} aria-hidden="true" />
+                            </>
+                        )}
+                    </button>
+
+                    {!isConnected && (
+                        <p className="text-center text-[11.5px] text-[var(--gold)]">
+                            Connecting to the live server — you can still submit in a moment.
+                        </p>
+                    )}
+                </form>
+
+                <div className="mt-5 flex items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-4 text-[12.5px]">
+                    <span className="text-[var(--text-secondary)]">Hosting instead?</span>
+                    <Link
+                        to="/create?tab=room"
+                        className="rounded font-semibold text-[var(--text-primary)] hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+                    >
+                        Create a room
+                    </Link>
                 </div>
-            )}
+            </div>
         </div>
     );
 }

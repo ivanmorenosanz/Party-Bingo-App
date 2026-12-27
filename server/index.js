@@ -4,6 +4,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 
 import { initDb } from './db.js';
+import { initSocket, getPublicRooms } from './socket.js';
 import usersRouter from './routes/users.js';
 import walletsRouter from './routes/wallets.js';
 
@@ -18,9 +19,19 @@ const __dirname = path.dirname(__filename);
 const app = express();
 const PORT = process.env.PORT || 3001;
 
+const HOST = process.env.HOST || '0.0.0.0';
+
+const LOCAL_OR_PRIVATE_ORIGIN_RE =
+    /^https?:\/\/(localhost|127\.0\.0\.1|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(1[6-9]|2\d|3[0-1])\.\d{1,3}\.\d{1,3})(:\d+)?$/;
+
 // Middleware
 app.use(cors({
-    origin: ['http://localhost:3000', 'http://localhost:5173'],
+    origin(origin, callback) {
+        if (!origin || LOCAL_OR_PRIVATE_ORIGIN_RE.test(origin)) {
+            return callback(null, true);
+        }
+        return callback(new Error(`Origin not allowed by CORS: ${origin}`));
+    },
     credentials: true,
 }));
 app.use(express.json());
@@ -38,6 +49,16 @@ app.use('/api/bingos', bingosRouter);
 app.use('/api/trades', tradesRouter);
 app.use('/api/leaderboard', leaderboardRouter);
 app.use('/api/markets', marketsRouter);
+
+// Public live rooms listing
+app.get('/api/rooms', (req, res) => {
+    try {
+        res.json({ rooms: getPublicRooms() });
+    } catch (err) {
+        console.error('Error listing rooms:', err);
+        res.status(500).json({ error: 'Failed to list rooms' });
+    }
+});
 
 // Health check
 app.get('/api/health', (req, res) => {
@@ -74,12 +95,12 @@ async function start() {
         const httpServer = createServer(app);
 
         // Initialize Socket.IO
-        const { initSocket } = await import('./socket.js');
-        initSocket(httpServer);
+        const io = initSocket(httpServer);
+        app.set('io', io);
         console.log('🔌 Socket.IO initialized');
 
-        httpServer.listen(PORT, () => {
-            console.log(`🎲 Bingo API Server running on http://localhost:${PORT}`);
+        httpServer.listen(PORT, HOST, () => {
+            console.log(`🎲 Bingo API Server running on http://${HOST}:${PORT}`);
             console.log(`   Database: ${path.join(__dirname, 'bingo.db')}`);
         });
     } catch (error) {

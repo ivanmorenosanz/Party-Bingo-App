@@ -1,273 +1,223 @@
-import { createContext, useContext, useState, useEffect } from 'react';
-import { userAPI, setToken } from '../api/client';
+import { createContext, useContext, useState, useEffect, useCallback, useMemo } from 'react';
+import { usersAPI, getToken, setToken } from '../api/client';
 
 const AuthContext = createContext(null);
-
-const DEFAULT_AVATAR = {
-    character: 'warrior',
-    frame: 'default',
-    background: 'purple',
-    badge: null,
-    effect: null,
-};
-
-const INITIAL_COSMETICS = ['default', 'purple', 'warrior', 'mage'];
 
 export function AuthProvider({ children }) {
     const [user, setUser] = useState(null);
     const [loading, setLoading] = useState(true);
     const [pendingVerification, setPendingVerification] = useState(null);
 
-    // Check for existing session on mount
+    // Restore an existing session from the server (token lives in localStorage)
     useEffect(() => {
-        const checkSession = async () => {
-            const token = localStorage.getItem('bingo_token');
+        let cancelled = false;
+
+        const restoreSession = async () => {
+            const token = getToken();
             if (token) {
                 try {
-                    const userData = await userAPI.getSession();
-                    setUser(userData);
-                } catch (error) {
-                    // Session invalid, clear token and check localStorage fallback
-                    setToken(null);
-                    const saved = localStorage.getItem('bingo_user');
-                    if (saved) {
-                        setUser(JSON.parse(saved));
+                    const userData = await usersAPI.getSession();
+                    if (!cancelled && userData) {
+                        setUser(userData);
                     }
-                }
-            } else {
-                // No token, check localStorage fallback
-                const saved = localStorage.getItem('bingo_user');
-                if (saved) {
-                    setUser(JSON.parse(saved));
+                } catch (error) {
+                    // Only discard the token when the server explicitly rejects it
+                    if (error?.status === 401 || error?.status === 403 || error?.status === 404) {
+                        setToken(null);
+                    }
+                    if (!cancelled) setUser(null);
                 }
             }
-            setLoading(false);
+            if (!cancelled) setLoading(false);
         };
-        checkSession();
+
+        restoreSession();
+        return () => {
+            cancelled = true;
+        };
     }, []);
 
-    // Sync user to localStorage as backup
+    // Throw away any stale legacy localStorage user blob from older builds
     useEffect(() => {
-        if (user) {
-            localStorage.setItem('bingo_user', JSON.stringify(user));
-        } else {
-            localStorage.removeItem('bingo_user');
-        }
-    }, [user]);
-
-    const isGuest = user?.isGuest || false;
-    const isVerified = user?.isVerified || false;
-
-    const signup = async (username, email, password) => {
         try {
-            const userData = await userAPI.signup(username, email, password);
+            localStorage.removeItem('bingo_user');
+        } catch {
+            // Ignore
+        }
+    }, []);
+
+    const refreshUser = useCallback(async () => {
+        if (!getToken()) {
+            setUser(null);
+            return null;
+        }
+        try {
+            const userData = await usersAPI.getSession();
+            setUser(userData);
+            return userData;
+        } catch (error) {
+            if (error?.status === 401 || error?.status === 403 || error?.status === 404) {
+                setToken(null);
+                setUser(null);
+            }
+            return null;
+        }
+    }, []);
+
+    const login = useCallback(async (email, password) => {
+        const userData = await usersAPI.login(email, password);
+        setUser(userData);
+        return userData;
+    }, []);
+
+    const signup = useCallback(async (username, email, password) => {
+        try {
+            const userData = await usersAPI.signup(username, email, password);
             setUser(userData);
             return { success: true, user: userData };
         } catch (error) {
-            // Fallback to local mode if API unavailable
-            if (error.message === 'OFFLINE') {
-                const newUser = {
-                    id: Date.now().toString(),
-                    username,
-                    email,
-                    isGuest: false,
-                    isVerified: true,
-                    avatar: DEFAULT_AVATAR,
-                    ownedCosmetics: INITIAL_COSMETICS,
-                    rewards: [],
-                    stats: {
-                        gamesPlayed: 0,
-                        gamesWon: 0,
-                        totalBingos: 0,
-                        currentStreak: 0,
-                        bestStreak: 0,
-                    },
-                    leagues: [],
-                    createdAt: new Date().toISOString(),
-                };
-                setUser(newUser);
-                return { success: true, user: newUser, offline: true };
-            }
-            return { success: false, error: error.message };
+            return { success: false, error: error?.message || 'Signup failed' };
         }
-    };
+    }, []);
 
-    const verifyEmail = (code) => {
-        if (!pendingVerification) {
-            return { success: false, error: 'No pending verification' };
-        }
-        if (code !== pendingVerification.code) {
-            return { success: false, error: 'Invalid verification code' };
-        }
-        // Code correct - in API mode, signup auto-verifies
-        setPendingVerification(null);
-        return { success: true };
-    };
+    const loginAsGuest = useCallback(async () => {
+        const userData = await usersAPI.guest();
+        setUser(userData);
+        return userData;
+    }, []);
 
-    const resendVerificationCode = () => {
-        if (!pendingVerification) {
-            return { success: false };
-        }
-        const newCode = Math.floor(100000 + Math.random() * 900000).toString();
-        setPendingVerification(prev => ({ ...prev, code: newCode }));
-        console.log('New verification code:', newCode);
-        return { success: true, code: newCode };
-    };
-
-    const loginAsGuest = async () => {
-        try {
-            const userData = await userAPI.loginAsGuest();
-            setUser(userData);
-            return userData;
-        } catch (error) {
-            // Fallback to local mode
-            const guestUser = {
-                id: `guest_${Date.now()}`,
-                username: `Guest_${Math.floor(Math.random() * 9999)}`,
-                email: null,
-                isGuest: true,
-                isVerified: false,
-                avatar: { ...DEFAULT_AVATAR, character: 'warrior' },
-                ownedCosmetics: ['default', 'warrior'],
-                rewards: [],
-                stats: {
-                    gamesPlayed: 0,
-                    gamesWon: 0,
-                    totalBingos: 0,
-                    currentStreak: 0,
-                    bestStreak: 0,
-                },
-                leagues: [],
-                createdAt: new Date().toISOString(),
-            };
-            setUser(guestUser);
-            return guestUser;
-        }
-    };
-
-    const login = async (email, password) => {
-        try {
-            const userData = await userAPI.login(email, password);
-            setUser(userData);
-            return userData;
-        } catch (error) {
-            // Fallback to local mode
-            if (error.message === 'OFFLINE') {
-                const mockUser = {
-                    id: Date.now().toString(),
-                    username: email.split('@')[0],
-                    email,
-                    isGuest: false,
-                    isVerified: true,
-                    avatar: DEFAULT_AVATAR,
-                    ownedCosmetics: INITIAL_COSMETICS,
-                    rewards: ['first_bingo', 'speed_demon'],
-                    stats: {
-                        gamesPlayed: 15,
-                        gamesWon: 8,
-                        totalBingos: 24,
-                        currentStreak: 3,
-                        bestStreak: 7,
-                    },
-                    leagues: ['league_1'],
-                    createdAt: new Date().toISOString(),
-                };
-                setUser(mockUser);
-                return mockUser;
-            }
-            throw error;
-        }
-    };
-
-    const logout = async () => {
-        try {
-            await userAPI.logout();
-        } catch (e) {
-            // Ignore
-        }
+    const logout = useCallback(async () => {
+        await usersAPI.logout();
         setUser(null);
         setPendingVerification(null);
-        localStorage.removeItem('bingo_user');
-    };
+        try {
+            localStorage.removeItem('bingo_user');
+        } catch {
+            // Ignore
+        }
+    }, []);
 
-    const upgradeFromGuest = () => {
-        logout();
+    const updateProfile = useCallback(async (updates) => {
+        if (!user?.id) throw new Error('Not authenticated');
+        const updated = await usersAPI.update(user.id, updates);
+        setUser((prev) => ({
+            ...(prev || {}),
+            ...(updated || {}),
+            // Preserve coins if the server response omitted them
+            coins: updated?.coins ?? prev?.coins,
+        }));
+        return updated;
+    }, [user?.id]);
+
+    // Legacy profile helpers — all funnel through updateProfile
+    const updateAvatar = useCallback(async (cosmetic) => {
+        if (!user) return;
+        const newAvatar = { ...(user.avatar || {}), ...cosmetic };
+        await updateProfile({ avatar: newAvatar });
+    }, [user, updateProfile]);
+
+    const addCosmetic = useCallback(async (cosmeticId) => {
+        if (!user) return;
+        const existing = Array.isArray(user.ownedCosmetics) ? user.ownedCosmetics : [];
+        if (existing.includes(cosmeticId)) return;
+        await updateProfile({ ownedCosmetics: [...existing, cosmeticId] });
+    }, [user, updateProfile]);
+
+    const addReward = useCallback(async (rewardId) => {
+        if (!user) return;
+        const existing = Array.isArray(user.rewards) ? user.rewards : [];
+        if (existing.includes(rewardId)) return;
+        await updateProfile({ rewards: [...existing, rewardId] });
+    }, [user, updateProfile]);
+
+    const updateStats = useCallback(async (stats) => {
+        if (!user) return;
+        const newStats = { ...(user.stats || {}), ...stats };
+        await updateProfile({ stats: newStats });
+    }, [user, updateProfile]);
+
+    // Legacy email-verification stubs (signup auto-verifies on the server)
+    const verifyEmail = useCallback((code) => {
+        if (!pendingVerification) return { success: false, error: 'No pending verification' };
+        if (code !== pendingVerification.code) return { success: false, error: 'Invalid verification code' };
+        setPendingVerification(null);
+        return { success: true };
+    }, [pendingVerification]);
+
+    const resendVerificationCode = useCallback(() => {
+        if (!pendingVerification) return { success: false };
+        const newCode = Math.floor(100000 + Math.random() * 900000).toString();
+        setPendingVerification((prev) => ({ ...prev, code: newCode }));
+        return { success: true, code: newCode };
+    }, [pendingVerification]);
+
+    const upgradeFromGuest = useCallback(async () => {
+        await logout();
         return { needsSignup: true };
-    };
+    }, [logout]);
 
-    const updateAvatar = async (cosmetic) => {
-        const newAvatar = { ...user.avatar, ...cosmetic };
-        setUser(prev => ({ ...prev, avatar: newAvatar }));
-        try {
-            await userAPI.updateUser(user.id, { avatar: newAvatar });
-        } catch (e) {
-            console.warn('Failed to sync avatar to server');
-        }
-    };
+    const isGuest = Boolean(user?.isGuest);
+    const isVerified = Boolean(user?.isVerified);
+    const isAuthenticated = Boolean(user);
 
-    const addCosmetic = async (cosmeticId) => {
-        const newCosmetics = [...user.ownedCosmetics, cosmeticId];
-        setUser(prev => ({ ...prev, ownedCosmetics: newCosmetics }));
-        try {
-            await userAPI.updateUser(user.id, { ownedCosmetics: newCosmetics });
-        } catch (e) {
-            console.warn('Failed to sync cosmetics to server');
-        }
-    };
-
-    const addReward = async (rewardId) => {
-        if (!user.rewards.includes(rewardId)) {
-            const newRewards = [...user.rewards, rewardId];
-            setUser(prev => ({ ...prev, rewards: newRewards }));
-            try {
-                await userAPI.updateUser(user.id, { rewards: newRewards });
-            } catch (e) {
-                console.warn('Failed to sync rewards to server');
-            }
-        }
-    };
-
-    const updateStats = async (stats) => {
-        const newStats = { ...user.stats, ...stats };
-        setUser(prev => ({ ...prev, stats: newStats }));
-        try {
-            await userAPI.updateUser(user.id, { stats: newStats });
-        } catch (e) {
-            console.warn('Failed to sync stats to server');
-        }
-    };
-
-    // Show loading state while checking session
-    if (loading) {
-        return (
-            <div className="min-h-screen flex items-center justify-center bg-gray-900">
-                <div className="text-white text-xl">Loading...</div>
-            </div>
-        );
-    }
-
-    return (
-        <AuthContext.Provider value={{
+    const value = useMemo(
+        () => ({
             user,
-            isAuthenticated: !!user,
+            loading,
+            isAuthenticated,
             isGuest,
             isVerified,
             pendingVerification,
-            signup,
-            verifyEmail,
-            resendVerificationCode,
             login,
+            signup,
             loginAsGuest,
             logout,
+            updateProfile,
+            refreshUser,
+            // Legacy helpers kept for existing screens
+            verifyEmail,
+            resendVerificationCode,
             upgradeFromGuest,
             updateAvatar,
             addCosmetic,
             addReward,
             updateStats,
-        }}>
-            {children}
-        </AuthContext.Provider>
+        }),
+        [
+            user,
+            loading,
+            isAuthenticated,
+            isGuest,
+            isVerified,
+            pendingVerification,
+            login,
+            signup,
+            loginAsGuest,
+            logout,
+            updateProfile,
+            refreshUser,
+            verifyEmail,
+            resendVerificationCode,
+            upgradeFromGuest,
+            updateAvatar,
+            addCosmetic,
+            addReward,
+            updateStats,
+        ]
     );
+
+    if (loading) {
+        return (
+            <div className="min-h-screen flex items-center justify-center bg-canvas">
+                <div className="flex items-center gap-3 text-ink-secondary text-sm">
+                    <span className="inline-block h-4 w-4 animate-spin rounded-full border-2 border-line-strong border-t-brand" />
+                    Loading…
+                </div>
+            </div>
+        );
+    }
+
+    return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }
 
 export function useAuth() {
